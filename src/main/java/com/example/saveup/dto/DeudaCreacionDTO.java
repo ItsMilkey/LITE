@@ -11,7 +11,8 @@ import lombok.Data;
 import java.math.BigDecimal;
 
 @Data
-@Schema(description = "Datos para crear o editar una deuda.")
+@Schema(description = "Datos para crear o editar una deuda. Además de nombre, se acepta exactamente una entrada "
+        + "financiera: condiciones, el formato histórico montoTotal + cantidadCuotas, o cuotaFija.")
 public class DeudaCreacionDTO {
 
     @NotBlank(message = "El nombre de la deuda es obligatorio")
@@ -29,15 +30,22 @@ public class DeudaCreacionDTO {
     private Integer cuotasPagadasPrevias = 0;
 
     @Valid
-    @Schema(description = "Condiciones del crédito. Obligatorio en la práctica para calcular la tabla.")
+    @Schema(description = "Entrada avanzada de condiciones del crédito. Mutuamente excluyente con cuotaFija "
+            + "y con el formato histórico montoTotal/cantidadCuotas.")
     private CondicionesCreditoInput condiciones;
+
+    @Valid
+    @Schema(description = "Entrada alternativa básica: monto fijo por cuota y plazo sin interés adicional. "
+            + "No se combina con condiciones ni con montoTotal/cantidadCuotas.")
+    private CuotaFijaInput cuotaFija;
 
     @Positive(message = "El monto total debe ser un número positivo")
     @Digits(integer = 13, fraction = 2, message = "El monto total debe tener como máximo 13 enteros y 2 decimales")
-    @Schema(description = "Monto total a pagar, con escala 2.", requiredMode = Schema.RequiredMode.REQUIRED)
+    @Schema(description = "Formato histórico: total a pagar, con escala 2. Se usa junto con cantidadCuotas "
+            + "y es mutuamente excluyente con condiciones y cuotaFija.")
     private BigDecimal montoTotal;
 
     @Positive(message = "La cantidad de cuotas debe ser un número positivo")
-    @Schema(description = "Cantidad total de cuotas.", requiredMode = Schema.RequiredMode.REQUIRED)
+    @Schema(description = "Formato histórico: cantidad total de cuotas, entre 1 y 360.")
     private Integer cantidadCuotas;
 }

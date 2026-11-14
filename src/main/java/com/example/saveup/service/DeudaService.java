@@ -1,6 +1,7 @@
 package com.example.saveup.service;
 
 import com.example.saveup.dto.CondicionesCreditoInput;
+import com.example.saveup.dto.CuotaFijaInput;
 import com.example.saveup.dto.DeudaCreacionDTO;
 import com.example.saveup.dto.DeudaResponseDTO;
 import com.example.saveup.dto.MovimientoResponseDTO;
@@ -10,7 +11,9 @@ import com.example.saveup.dto.PagoDeudaResponseDTO;
 import com.example.saveup.dto.SimulacionCreditoResponseDTO.CuotaSimulacionDTO;
 import com.example.saveup.error.CodigoError;
 import com.example.saveup.error.DatosInvalidosException;
+import com.example.saveup.error.ErrorCampo;
 import com.example.saveup.error.ErrorNegocio;
+import com.example.saveup.error.ValidacionFallidaException;
 import com.example.saveup.model.Categoria;
 import com.example.saveup.model.CodigoCategoria;
 import com.example.saveup.model.Deuda;
@@ -66,6 +69,7 @@ public class DeudaService {
 
     private static final int ESCALA_DINERO = 2;
     private static final RoundingMode REDONDEO = RoundingMode.HALF_UP;
+    private static final BigDecimal MONTO_MAXIMO = new BigDecimal("9999999999999.99");
 
     private final DeudaRepository deudaRepository;
     private final UsuarioRepository usuarioRepository;
@@ -201,12 +205,15 @@ public class DeudaService {
 
         securityUtils.validarPropietario(deuda.getUsuario().getRut());
 
+        validarExclusividadEntrada(dto);
+
         Integer pagos = deudaRepository.countPagosPorDeuda(deudaId);
         if (pagos != null && pagos > 0) {
             // Con pagos registrados las condiciones financieras quedan congeladas:
             // cambiarlas invalidaría los pagos ya imputados. Sí se pueden corregir
             // la etiqueta y cuotasPagadasPrevias (T1c).
-            if (dto.getCondiciones() != null || dto.getMontoTotal() != null || dto.getCantidadCuotas() != null) {
+            if (dto.getCondiciones() != null || dto.getCuotaFija() != null
+                    || dto.getMontoTotal() != null || dto.getCantidadCuotas() != null) {
                 throw new ErrorNegocio(CodigoError.CONFLICTO_REGLA_NEGOCIO,
                         "No se pueden editar las condiciones de una deuda que ya tiene pagos registrados.");
             }
@@ -437,6 +444,7 @@ public class DeudaService {
     }
 
     private void aplicarCalculoGuardar(Deuda deuda, DeudaCreacionDTO dto) {
+        validarExclusividadEntrada(dto);
         deuda.setNombre(dto.getNombre());
         deuda.setDescripcion(dto.getDescripcion());
         deuda.setTipoDeuda(dto.getTipoDeuda() != null ? dto.getTipoDeuda() : TipoDeuda.OTRO);
@@ -448,12 +456,53 @@ public class DeudaService {
         CondicionesCreditoInput condDto = dto.getCondiciones();
         ResolutorCondiciones.ResultadoResolucion res;
 
-        if (condDto != null) {
+        if (dto.getCuotaFija() != null) {
+            CuotaFijaInput cuotaFija = dto.getCuotaFija();
+            if (cuotaFija.getValorCuota() == null) {
+                throw new ValidacionFallidaException("cuotaFija.valorCuota", "El valor de cuota es obligatorio.");
+            }
+            if (cuotaFija.getCantidadCuotas() == null) {
+                throw new ValidacionFallidaException(
+                        "cuotaFija.cantidadCuotas", "La cantidad de cuotas es obligatoria.");
+            }
+            if (cuotaFija.getCantidadCuotas() < 1 || cuotaFija.getCantidadCuotas() > 360) {
+                throw new ValidacionFallidaException(
+                        "cuotaFija.cantidadCuotas", "La cantidad de cuotas debe estar entre 1 y 360.");
+            }
+            if (cuotaFija.getValorCuota().signum() <= 0) {
+                throw new ValidacionFallidaException("cuotaFija.valorCuota", "El valor de cuota debe ser mayor a 0.");
+            }
+            if (deuda.getCuotasPagadasPrevias() != 0) {
+                throw new ValidacionFallidaException(
+                        "cuotasPagadasPrevias", "Debe ser 0 al ingresar una cuota fija.");
+            }
+
+            BigDecimal montoDerivado = cuotaFija.getValorCuota()
+                    .multiply(BigDecimal.valueOf(cuotaFija.getCantidadCuotas()));
+            if (montoDerivado.compareTo(MONTO_MAXIMO) > 0) {
+                throw new ValidacionFallidaException("cuotaFija.valorCuota",
+                        "El total derivado de la cuota y el plazo supera el máximo de monto aceptado.");
+            }
+            condDto = CondicionesCreditoInput.builder()
+                    .modalidad(ModalidadCalculo.SIN_INTERES)
+                    .montoCapital(montoDerivado)
+                    .cantidadCuotas(cuotaFija.getCantidadCuotas())
+                    .fechaPrimeraCuota(cuotaFija.getFechaPrimeraCuota())
+                    .build();
+            res = motorFinanciero.resolver(condDto);
+        } else if (condDto != null) {
             res = motorFinanciero.resolver(condDto);
         } else {
             // Compatibilidad
             if (dto.getMontoTotal() == null || dto.getCantidadCuotas() == null) {
-                throw new DatosInvalidosException("Si no hay bloque condiciones, debe proporcionar montoTotal y cantidadCuotas");
+                List<ErrorCampo> errores = new ArrayList<>();
+                if (dto.getMontoTotal() == null) {
+                    errores.add(new ErrorCampo("montoTotal", "El formato histórico requiere montoTotal."));
+                }
+                if (dto.getCantidadCuotas() == null) {
+                    errores.add(new ErrorCampo("cantidadCuotas", "El formato histórico requiere cantidadCuotas."));
+                }
+                throw new ValidacionFallidaException(errores);
             }
             CondicionesCreditoInput compDto = CondicionesCreditoInput.builder()
                 .modalidad(ModalidadCalculo.SIN_INTERES)
@@ -490,6 +539,43 @@ public class DeudaService {
 
         deuda.setMontoPagadoPrevio(
                 sumarCuotasPagadasPrevias(deuda.getCuotasPagadasPrevias(), resultado.tabla()));
+    }
+
+    /** Rechaza entradas financieras mezcladas en vez de elegir una silenciosamente. */
+    private void validarExclusividadEntrada(DeudaCreacionDTO dto) {
+        boolean tieneMontoHistorico = dto.getMontoTotal() != null;
+        boolean tieneCuotasHistoricas = dto.getCantidadCuotas() != null;
+        boolean tieneFormatoHistorico = tieneMontoHistorico || tieneCuotasHistoricas;
+        String mensaje = "Usa exactamente una forma financiera: condiciones, cuotaFija o el formato "
+                + "histórico montoTotal/cantidadCuotas; no combines estas formas.";
+
+        if (dto.getCuotaFija() != null && dto.getCondiciones() != null) {
+            throw new ValidacionFallidaException(List.of(
+                    new ErrorCampo("cuotaFija", mensaje),
+                    new ErrorCampo("condiciones", mensaje)));
+        }
+        if (dto.getCuotaFija() != null && tieneFormatoHistorico) {
+            List<ErrorCampo> errores = new ArrayList<>();
+            errores.add(new ErrorCampo("cuotaFija", mensaje));
+            if (tieneMontoHistorico) {
+                errores.add(new ErrorCampo("montoTotal", mensaje));
+            }
+            if (tieneCuotasHistoricas) {
+                errores.add(new ErrorCampo("cantidadCuotas", mensaje));
+            }
+            throw new ValidacionFallidaException(errores);
+        }
+        if (dto.getCondiciones() != null && tieneFormatoHistorico) {
+            List<ErrorCampo> errores = new ArrayList<>();
+            errores.add(new ErrorCampo("condiciones", mensaje));
+            if (tieneMontoHistorico) {
+                errores.add(new ErrorCampo("montoTotal", mensaje));
+            }
+            if (tieneCuotasHistoricas) {
+                errores.add(new ErrorCampo("cantidadCuotas", mensaje));
+            }
+            throw new ValidacionFallidaException(errores);
+        }
     }
 
     /** Suma de (cuota + costo adicional) de las primeras {@code cuotasPagadasPrevias} cuotas. */

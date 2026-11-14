@@ -1,6 +1,7 @@
 package com.example.saveup.service;
 
 import com.example.saveup.dto.CondicionesCreditoInput;
+import com.example.saveup.dto.CuotaFijaInput;
 import com.example.saveup.dto.DeudaCreacionDTO;
 import com.example.saveup.dto.DeudaResponseDTO;
 import com.example.saveup.dto.PageResponseDTO;
@@ -9,6 +10,7 @@ import com.example.saveup.dto.PagoDeudaResponseDTO;
 import com.example.saveup.dto.SimulacionCreditoResponseDTO.CuotaSimulacionDTO;
 import com.example.saveup.error.CodigoError;
 import com.example.saveup.error.ErrorNegocio;
+import com.example.saveup.error.ValidacionFallidaException;
 import com.example.saveup.model.Categoria;
 import com.example.saveup.model.Deuda;
 import com.example.saveup.model.Movimiento;
@@ -213,6 +215,66 @@ class DeudaServiceTest {
     }
 
     @Test
+    @DisplayName("crearDeuda normaliza cuotaFija a SIN_INTERES usando el total exacto cuota × plazo")
+    void crearDeuda_cuotaFija_normalizaConMotor() {
+        DeudaCreacionDTO dto = new DeudaCreacionDTO();
+        dto.setNombre("Cuota fija");
+        CuotaFijaInput cuotaFija = new CuotaFijaInput();
+        cuotaFija.setValorCuota(new BigDecimal("123.45"));
+        cuotaFija.setCantidadCuotas(7);
+        cuotaFija.setFechaPrimeraCuota(LocalDate.of(2026, 1, 31));
+        dto.setCuotaFija(cuotaFija);
+
+        when(securityUtils.getAuthenticatedRut()).thenReturn(RUT);
+        when(usuarioRepository.findById(RUT)).thenReturn(Optional.of(usuario));
+        when(deudaRepository.save(any(Deuda.class))).thenAnswer(invocacion -> {
+            Deuda guardada = invocacion.getArgument(0);
+            guardada.setId(1L);
+            return guardada;
+        });
+        when(deudaRepository.findDeudaDTOById(1L)).thenReturn(Optional.of(
+                proyeccion(1L, new BigDecimal("864.15"), 7, BigDecimal.ZERO)));
+
+        deudaService.crearDeuda(dto);
+
+        var captor = org.mockito.ArgumentCaptor.forClass(Deuda.class);
+        verify(deudaRepository).save(captor.capture());
+        Deuda guardada = captor.getValue();
+        assertEquals(ModalidadCalculo.SIN_INTERES, guardada.getModalidadCalculo());
+        assertEquals(0, new BigDecimal("864.15").compareTo(guardada.getMontoCapital()));
+        assertEquals(0, new BigDecimal("864.15").compareTo(guardada.getMontoTotal()));
+        assertEquals(0, new BigDecimal("123.45").compareTo(guardada.getValorCuota()));
+        assertEquals(7, guardada.getCantidadCuotas());
+        assertEquals(LocalDate.of(2026, 1, 31), guardada.getFechaPrimeraCuota());
+        assertEquals(0, guardada.getCuotasPagadasPrevias());
+    }
+
+    @Test
+    @DisplayName("cuotaFija rechaza cuotas previas y un total derivado por encima del máximo")
+    void crearDeuda_cuotaFija_rechazaRangosDeNegocio() {
+        DeudaCreacionDTO dto = new DeudaCreacionDTO();
+        dto.setNombre("Cuota fija inválida");
+        CuotaFijaInput cuotaFija = new CuotaFijaInput();
+        cuotaFija.setValorCuota(new BigDecimal("27777777777.78"));
+        cuotaFija.setCantidadCuotas(360);
+        dto.setCuotaFija(cuotaFija);
+
+        when(securityUtils.getAuthenticatedRut()).thenReturn(RUT);
+        when(usuarioRepository.findById(RUT)).thenReturn(Optional.of(usuario));
+        ValidacionFallidaException totalExcedido = assertThrows(ValidacionFallidaException.class,
+                () -> deudaService.crearDeuda(dto));
+        assertEquals("cuotaFija.valorCuota", totalExcedido.getErrores().getFirst().campo());
+        verify(deudaRepository, never()).save(any(Deuda.class));
+
+        cuotaFija.setValorCuota(new BigDecimal("1.00"));
+        dto.setCuotasPagadasPrevias(1);
+        ValidacionFallidaException cuotasPrevias = assertThrows(ValidacionFallidaException.class,
+                () -> deudaService.crearDeuda(dto));
+        assertEquals("cuotasPagadasPrevias", cuotasPrevias.getErrores().getFirst().campo());
+        verify(deudaRepository, never()).save(any(Deuda.class));
+    }
+
+    @Test
     @DisplayName("obtenerDeudasPorUsuario debe utilizar la proyección JPQL optimizada (1 sola query, sin N+1)")
     void obtenerDeudasPorUsuario_ejecutaConsultaOptimizadaSinNPlusOne() {
         when(usuarioRepository.existsById(RUT)).thenReturn(true);
@@ -402,6 +464,47 @@ class DeudaServiceTest {
 
         ErrorNegocio ex = assertThrows(ErrorNegocio.class, () -> deudaService.editarDeuda(1L, dto));
         assertEquals(CodigoError.CONFLICTO_REGLA_NEGOCIO, ex.getCodigo());
+        verify(deudaRepository, never()).save(any(Deuda.class));
+    }
+
+    @Test
+    @DisplayName("Editar una deuda sin pagos acepta cuotaFija y actualiza sus condiciones financieras")
+    void editarDeuda_sinPagos_cuotaFijaActualiza() {
+        stubBuscarDeuda();
+        when(deudaRepository.countPagosPorDeuda(1L)).thenReturn(0);
+        when(deudaRepository.save(any(Deuda.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(deudaRepository.findDeudaDTOById(1L)).thenReturn(Optional.of(
+                proyeccion(1L, new BigDecimal("370.35"), 3, BigDecimal.ZERO)));
+
+        DeudaCreacionDTO dto = new DeudaCreacionDTO();
+        dto.setNombre("Actualizada");
+        CuotaFijaInput cuotaFija = new CuotaFijaInput();
+        cuotaFija.setValorCuota(new BigDecimal("123.45"));
+        cuotaFija.setCantidadCuotas(3);
+        dto.setCuotaFija(cuotaFija);
+
+        deudaService.editarDeuda(1L, dto);
+
+        assertEquals(ModalidadCalculo.SIN_INTERES, deuda.getModalidadCalculo());
+        assertEquals(0, new BigDecimal("370.35").compareTo(deuda.getMontoTotal()));
+        assertEquals(0, new BigDecimal("123.45").compareTo(deuda.getValorCuota()));
+        assertEquals(3, deuda.getCantidadCuotas());
+    }
+
+    @Test
+    @DisplayName("Editar con pagos bloquea también los cambios financieros enviados como cuotaFija")
+    void editarDeuda_conPagos_cuotaFijaBloqueada() {
+        stubBuscarDeuda();
+        when(deudaRepository.countPagosPorDeuda(1L)).thenReturn(1);
+        DeudaCreacionDTO dto = new DeudaCreacionDTO();
+        dto.setNombre("Deuda");
+        CuotaFijaInput cuotaFija = new CuotaFijaInput();
+        cuotaFija.setValorCuota(new BigDecimal("10000.00"));
+        cuotaFija.setCantidadCuotas(10);
+        dto.setCuotaFija(cuotaFija);
+
+        ErrorNegocio error = assertThrows(ErrorNegocio.class, () -> deudaService.editarDeuda(1L, dto));
+        assertEquals(CodigoError.CONFLICTO_REGLA_NEGOCIO, error.getCodigo());
         verify(deudaRepository, never()).save(any(Deuda.class));
     }
 

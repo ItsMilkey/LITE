@@ -1,8 +1,15 @@
 package com.example.saveup.controller;
 
 import com.example.saveup.config.OpenApiConfig;
+import com.example.saveup.dto.CuotaFijaInput;
+import com.example.saveup.dto.DeudaCreacionDTO;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.BeanDescription;
+import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
+import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,6 +26,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -93,6 +101,95 @@ class OpenApiContractTest {
                 assertTrue(propiedades.has(campo),
                         "El campo \"" + campo + "\" del problem+json real no existe en el esquema "
                                 + OpenApiConfig.ESQUEMA_PROBLEMA + "; actualiza ProblemaHttpDTO."));
+    }
+
+    @Test
+    @DisplayName("El esquema OpenAPI de entrada de deuda refleja las propiedades y requeridos de los DTO reales")
+    void esquemaDeudaCreacionCoincideConLosDto() throws Exception {
+        MvcResult docs = mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode esquemas = objectMapper.readTree(docs.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                .path("components").path("schemas");
+
+        validarEsquemaDto(esquemas.path("DeudaCreacionDTO"), DeudaCreacionDTO.class);
+        validarEsquemaDto(esquemas.path("CuotaFijaInput"), CuotaFijaInput.class);
+    }
+
+    @Test
+    @DisplayName("OpenAPI describe las formas de entrada de deuda, exclusividad y errores por campo")
+    void documentacionDeudaDescribeFormasYErrores() throws Exception {
+        MvcResult docs = mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode contrato = objectMapper.readTree(docs.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        JsonNode schemas = contrato.path("components").path("schemas");
+
+        validarDocumentacionDeuda(contrato.path("paths").path("/api/v1/deudas").path("post"), schemas, false);
+        validarDocumentacionDeuda(
+                contrato.path("paths").path("/api/v1/deudas/{deudaId}").path("put"), schemas, true);
+
+        JsonNode propiedadesEntrada = schemas.path("DeudaCreacionDTO").path("properties");
+        assertTrue(propiedadesEntrada.has("condiciones"));
+        assertTrue(propiedadesEntrada.has("cuotaFija"));
+        assertTrue(propiedadesEntrada.has("montoTotal"));
+        assertTrue(propiedadesEntrada.has("cantidadCuotas"));
+        assertTrue(schemas.path("ProblemaHttp").path("properties").path("errores").path("type")
+                .asText().equals("array"), "VALIDACION_FALLIDA debe exponer errores[] por campo.");
+    }
+
+    private void validarDocumentacionDeuda(JsonNode operacion, JsonNode schemas, boolean edicion) {
+        String descripcion = operacion.path("description").asText();
+        for (String forma : List.of("exactamente una", "condiciones", "montoTotal + cantidadCuotas", "cuotaFija")) {
+            assertTrue(descripcion.contains(forma), "Falta documentar " + forma + " en la operación de deuda.");
+        }
+        assertTrue(descripcion.contains("No combines estas formas"),
+                "OpenAPI debe advertir que las formas alternativas son excluyentes.");
+        assertTrue(descripcion.contains("400 VALIDACION_FALLIDA") && descripcion.contains("errores[]"),
+                "OpenAPI debe documentar el código y la respuesta de validación con campos.");
+        assertTrue(descripcion.contains("cuotaFija.valorCuota"),
+                "OpenAPI debe identificar el campo señalado por un total derivado fuera de rango.");
+        if (edicion) {
+            assertTrue(descripcion.contains("409") && descripcion.contains("pagos"),
+                    "OpenAPI debe conservar el conflicto de edición financiera cuando hay pagos.");
+        }
+
+        JsonNode errores = operacion.path("responses").path("400").path("content")
+                .path("application/problem+json").path("schema");
+        assertEquals("#/components/schemas/ProblemaHttp", errores.path("$ref").asText());
+        assertTrue(schemas.path("ProblemaHttp").path("properties").has("errores"));
+    }
+
+    private void validarEsquemaDto(JsonNode esquema, Class<?> tipoDto) {
+        assertTrue(esquema.isObject(), "OpenAPI debe declarar " + tipoDto.getSimpleName());
+        BeanDescription descripcion = objectMapper.getSerializationConfig().introspect(
+                objectMapper.constructType(tipoDto));
+        Set<String> propiedadesDto = descripcion.findProperties().stream()
+                .map(BeanPropertyDefinition::getName)
+                .collect(Collectors.toSet());
+        Set<String> propiedadesOpenApi = new HashSet<>();
+        esquema.path("properties").fieldNames().forEachRemaining(propiedadesOpenApi::add);
+        assertEquals(propiedadesDto, propiedadesOpenApi,
+                "Las propiedades OpenAPI deben coincidir con " + tipoDto.getSimpleName());
+
+        Set<String> requeridasDto = java.util.Arrays.stream(tipoDto.getDeclaredFields())
+                .filter(campo -> {
+                    Schema anotacion = campo.getAnnotation(Schema.class);
+                    return anotacion != null && anotacion.requiredMode() == Schema.RequiredMode.REQUIRED;
+                })
+                .map(java.lang.reflect.Field::getName)
+                .collect(Collectors.toSet());
+        Set<String> requeridasPorValidacion = java.util.Arrays.stream(tipoDto.getDeclaredFields())
+                .filter(campo -> campo.isAnnotationPresent(NotNull.class)
+                        || campo.isAnnotationPresent(NotBlank.class))
+                .map(java.lang.reflect.Field::getName)
+                .collect(Collectors.toSet());
+        Set<String> requeridasOpenApi = new HashSet<>();
+        esquema.path("required").elements().forEachRemaining(campo -> requeridasOpenApi.add(campo.asText()));
+        assertEquals(requeridasPorValidacion, requeridasDto,
+                "@Schema required debe coincidir con Bean Validation en " + tipoDto.getSimpleName());
+        assertEquals(requeridasDto, requeridasOpenApi,
+                "Los campos requeridos OpenAPI deben derivarse de @Schema en " + tipoDto.getSimpleName());
     }
 
     private void validarContrato(JsonNode contrato) {

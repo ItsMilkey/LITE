@@ -35,7 +35,14 @@ public class DeudaController {
     }
 
     @PostMapping
-    @Operation(summary = "Registra una deuda del usuario autenticado", operationId = "crearDeuda")
+    @Operation(summary = "Registra una deuda del usuario autenticado",
+            description = "Usa exactamente una entrada financiera: condiciones, el formato histórico "
+                    + "montoTotal + cantidadCuotas, o cuotaFija {valorCuota, cantidadCuotas, fechaPrimeraCuota?}. "
+                    + "No combines estas formas: responde 400 VALIDACION_FALLIDA con errores[] y los campos "
+                    + "en conflicto. Un total derivado fuera del máximo señala cuotaFija.valorCuota. "
+                    + "cuotaFija representa SIN_INTERES y no admite cuotas pagadas previas. "
+                    + "El total derivado no puede superar 9.999.999.999.999,99.",
+            operationId = "crearDeuda")
     public ResponseEntity<DeudaResponseDTO> crearDeuda(@Valid @RequestBody DeudaCreacionDTO dto) {
         return ResponseEntity.status(HttpStatus.CREATED).body(deudaService.crearDeuda(dto));
     }
@@ -58,7 +65,16 @@ public class DeudaController {
     }
 
     @PutMapping("/{deudaId}")
-    @Operation(summary = "Edita una deuda existente", operationId = "editarDeuda")
+    @Operation(summary = "Edita una deuda existente",
+            description = "Acepta exactamente una entrada financiera: condiciones, el formato histórico "
+                    + "montoTotal + cantidadCuotas, o cuotaFija {valorCuota, cantidadCuotas, fechaPrimeraCuota?}. "
+                    + "No combines estas formas: responde 400 VALIDACION_FALLIDA con errores[] y los campos "
+                    + "en conflicto. Un total derivado fuera del máximo señala cuotaFija.valorCuota. "
+                    + "cuotaFija representa SIN_INTERES y no admite cuotas pagadas previas. "
+                    + "El total derivado no puede superar 9.999.999.999.999,99. "
+                    + "Las condiciones financieras no se pueden cambiar si la deuda ya tiene pagos "
+                    + "(409 CONFLICTO_REGLA_NEGOCIO).",
+            operationId = "editarDeuda")
     public ResponseEntity<DeudaResponseDTO> editarDeuda(@PathVariable Long deudaId,
                                                         @Valid @RequestBody DeudaCreacionDTO dto) {
         return ResponseEntity.ok(deudaService.editarDeuda(deudaId, dto));

@@ -1,6 +1,7 @@
 package com.example.saveup.controller;
 
 import com.example.saveup.dto.DeudaResponseDTO;
+import com.example.saveup.dto.SimulacionCreditoResponseDTO.CuotaSimulacionDTO;
 import com.example.saveup.dto.SimulacionCreditoRequestDTO;
 import com.example.saveup.model.Deuda;
 import com.example.saveup.model.Movimiento;
@@ -14,6 +15,7 @@ import com.example.saveup.repository.MovimientoRepository;
 import com.example.saveup.repository.UsuarioRepository;
 import com.example.saveup.security.JwtService;
 import com.example.saveup.service.SimulacionService;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -127,6 +129,150 @@ class DeudaControllerTest {
                 .andExpect(jsonPath("$.valorCuota").value(10000.00))
                 .andExpect(jsonPath("$.montoTotal").value(100000.00))
                 .andExpect(jsonPath("$.tasaMensual").value(0.0));
+    }
+
+    @Test
+    @DisplayName("cuotaFija con plazo máximo calcula el total exacto y conserva cada cuota del motor")
+    void crearDeuda_cuotaFija_extremoMantieneCuotaEnTodaLaTabla() throws Exception {
+        String json = """
+                {"nombre":"Cuota fija extrema","cuotaFija":{"valorCuota":27777777777.77,"cantidadCuotas":360,"fechaPrimeraCuota":"2026-01-31"}}
+                """;
+
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.modalidadCalculo").value("SIN_INTERES"))
+                .andExpect(jsonPath("$.valorCuota").value(27777777777.77))
+                .andExpect(jsonPath("$.montoTotal").value(9999999999997.20))
+                .andExpect(jsonPath("$.montoCapital").value(9999999999997.20))
+                .andExpect(jsonPath("$.cantidadCuotas").value(360))
+                .andExpect(jsonPath("$.fechaPrimeraCuota").value("2026-01-31"))
+                .andExpect(jsonPath("$.fechaUltimaCuota").value("2055-12-31"));
+        verify(movimientoRepository, never()).save(any());
+
+        Deuda guardada = savedDeudaRef.get();
+        when(deudaRepository.findById(1L)).thenReturn(Optional.of(guardada));
+        MvcResult amortizacion = mockMvc.perform(get("/api/v1/deudas/1/amortizacion")
+                        .header("Authorization", "Bearer " + validToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        List<CuotaSimulacionDTO> tabla = objectMapper.readValue(
+                amortizacion.getResponse().getContentAsString(), new TypeReference<>() {});
+
+        assertEquals(360, tabla.size());
+        BigDecimal cuotaIngresada = new BigDecimal("27777777777.77");
+        assertTrue(tabla.stream().allMatch(cuota -> cuotaIngresada.compareTo(cuota.getCuota()) == 0),
+                "La cuota derivada de cada período debe ser idéntica a la ingresada, incluida la última.");
+    }
+
+    @Test
+    @DisplayName("cuotaFija conserva el mínimo y el máximo monetario exactos en toda la tabla")
+    void crearDeuda_cuotaFija_minimoYMaximoMantienenCuota() throws Exception {
+        when(deudaRepository.findById(1L)).thenAnswer(inv -> Optional.of(savedDeudaRef.get()));
+        verificarCuotaFijaEnTabla("Máximo", "9999999999999.99", 1, "9999999999999.99");
+        verificarCuotaFijaEnTabla("Mínimo", "0.01", 360, "0.01");
+    }
+
+    private void verificarCuotaFijaEnTabla(String nombre, String valorCuota, int cantidad, String esperado)
+            throws Exception {
+        String json = "{\"nombre\":\"" + nombre + "\",\"cuotaFija\":{\"valorCuota\":" + valorCuota
+                + ",\"cantidadCuotas\":" + cantidad + "}}";
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json))
+                .andExpect(status().isCreated());
+
+        MvcResult amortizacion = mockMvc.perform(get("/api/v1/deudas/1/amortizacion")
+                        .header("Authorization", "Bearer " + validToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        List<CuotaSimulacionDTO> tabla = objectMapper.readValue(
+                amortizacion.getResponse().getContentAsString(), new TypeReference<>() {});
+        BigDecimal cuotaEsperada = new BigDecimal(esperado);
+        assertEquals(cantidad, tabla.size());
+        assertTrue(tabla.stream().allMatch(cuota -> cuotaEsperada.compareTo(cuota.getCuota()) == 0),
+                "Cada cuota debe ser exactamente " + esperado + " para " + cantidad + " períodos.");
+    }
+
+    @Test
+    @DisplayName("cuotaFija sin fecha crea una deuda por cuotas sin calendario")
+    void crearDeuda_cuotaFija_sinFechaMantieneFechaNula() throws Exception {
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nombre\":\"Cuota fija\",\"cuotaFija\":{\"valorCuota\":15000.25,\"cantidadCuotas\":24}}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.montoTotal").value(360006.00))
+                .andExpect(jsonPath("$.valorCuota").value(15000.25))
+                .andExpect(jsonPath("$.fechaPrimeraCuota").doesNotExist());
+    }
+
+    @Test
+    @DisplayName("cuotaFija no se puede mezclar con condiciones ni con el formato histórico")
+    void crearDeuda_cuotaFijaMezclada_retorna400() throws Exception {
+        assertPostValidacionCampos(
+                "{\"nombre\":\"Ambigua\",\"montoTotal\":100,\"cantidadCuotas\":1,\"cuotaFija\":{\"valorCuota\":100,\"cantidadCuotas\":1}}",
+                "cuotaFija", "montoTotal", "cantidadCuotas");
+        assertPostValidacionCampos(
+                "{\"nombre\":\"Ambigua\",\"condiciones\":{\"modalidad\":\"SIN_INTERES\",\"montoCapital\":100,\"cantidadCuotas\":1},\"cuotaFija\":{\"valorCuota\":100,\"cantidadCuotas\":1}}",
+                "cuotaFija", "condiciones");
+        assertPostValidacionCampos(
+                "{\"nombre\":\"Ambigua\",\"condiciones\":{\"modalidad\":\"SIN_INTERES\",\"montoCapital\":100,\"cantidadCuotas\":1},\"montoTotal\":100,\"cantidadCuotas\":1}",
+                "condiciones", "montoTotal", "cantidadCuotas");
+    }
+
+    @Test
+    @DisplayName("Sin una forma financiera la solicitud indica los campos requeridos")
+    void crearDeuda_sinFormaFinanciera_retornaValidacionConCampos() throws Exception {
+        assertPostValidacionCampos("{\"nombre\":\"Sin condiciones\"}", "montoTotal", "cantidadCuotas");
+    }
+
+    @Test
+    @DisplayName("cuotaFija valida el rango del plazo y rechaza totales derivados sobre el máximo")
+    void crearDeuda_cuotaFijaFueraDeRango_retorna400() throws Exception {
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nombre\":\"Plazo inválido\",\"cuotaFija\":{\"valorCuota\":1,\"cantidadCuotas\":361}}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.codigo").value("VALIDACION_FALLIDA"))
+                .andExpect(jsonPath("$.errores[0].campo").value("cuotaFija.cantidadCuotas"));
+
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nombre\":\"Total fuera de rango\",\"cuotaFija\":{\"valorCuota\":27777777777.78,\"cantidadCuotas\":360}}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.codigo").value("VALIDACION_FALLIDA"))
+                .andExpect(jsonPath("$.errores[0].campo").value("cuotaFija.valorCuota"));
+    }
+
+    private void assertPostValidacionCampos(String json, String... campos) throws Exception {
+        mockMvc.perform(post("/api/v1/deudas")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.codigo").value("VALIDACION_FALLIDA"))
+                .andExpect(jsonPath("$.errores[*].campo",
+                        org.hamcrest.Matchers.containsInAnyOrder((Object[]) campos)));
+    }
+
+    @Test
+    @DisplayName("cuotaFija rechaza montos cero y más de dos decimales")
+    void crearDeuda_cuotaFijaMontoInvalido_retorna400() throws Exception {
+        for (String valor : List.of("0", "1.001")) {
+            mockMvc.perform(post("/api/v1/deudas")
+                            .header("Authorization", "Bearer " + validToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"nombre\":\"Monto inválido\",\"cuotaFija\":{\"valorCuota\":"
+                                    + valor + ",\"cantidadCuotas\":1}}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.codigo").value("VALIDACION_FALLIDA"));
+        }
     }
 
     // ──────────────────────── 2. Una deuda por modalidad vs simulador ────────────────────────
@@ -276,6 +422,23 @@ class DeudaControllerTest {
                         .header("Authorization", "Bearer " + validToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.codigo").value("CONFLICTO_REGLA_NEGOCIO"));
+    }
+
+    @Test
+    @DisplayName("Editar con pagos mantiene 409 al cambiar condiciones mediante cuotaFija")
+    void editarDeuda_conPagos_cuotaFijaRetorna409() throws Exception {
+        Deuda deuda = new Deuda();
+        deuda.setId(1L);
+        deuda.setUsuario(usuario);
+        when(deudaRepository.findById(1L)).thenReturn(Optional.of(deuda));
+        when(deudaRepository.countPagosPorDeuda(1L)).thenReturn(1);
+
+        mockMvc.perform(put("/api/v1/deudas/1")
+                        .header("Authorization", "Bearer " + validToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nombre\":\"Deuda Edit\",\"cuotaFija\":{\"valorCuota\":1000,\"cantidadCuotas\":5}}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.codigo").value("CONFLICTO_REGLA_NEGOCIO"));
     }
