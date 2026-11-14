@@ -107,6 +107,7 @@ class DeudaVinculadaIntegracionTest {
                 .andExpect(jsonPath("$.partidas[0].categoriaId").value(deudas.getId()))
                 .andExpect(jsonPath("$.partidas[0].categoriaCodigo").value("DEUDAS"))
                 .andExpect(jsonPath("$.partidas[0].deudaId").value(deuda.getId()))
+                .andExpect(jsonPath("$.partidas[0].deudaNombre").value("Crédito 430000.00"))
                 .andExpect(jsonPath("$.partidas[0].estadoCuota").value("PENDIENTE"))
                 .andExpect(jsonPath("$.partidas[0].vinculoDesactualizado").value(false))
                 .andExpect(jsonPath("$.avisos.length()").value(0))
@@ -301,6 +302,51 @@ class DeudaVinculadaIntegracionTest {
         PartidaPlan partida = partidaPlanRepository.findById(id).orElseThrow();
         assertEquals(deudaId, partida.getDeuda().getId());
         return id;
+    }
+
+    @Test
+    @DisplayName("Nueva fecha de primera cuota: fija el calendario sin tocar montos")
+    void fechaPrimeraCuota_sinCambiarMontos() throws Exception {
+        Deuda deuda = deudaRepository.save(deuda(usuario, "300000.00", 6, null, "0.00"));
+
+        mockMvc.perform(patch("/api/v1/deudas/{id}/fecha-primera-cuota", deuda.getId())
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fechaPrimeraCuota\":\"2026-11-15\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.fechaPrimeraCuota").value("2026-11-15"))
+                .andExpect(jsonPath("$.fechaUltimaCuota").value("2027-04-15"))
+                .andExpect(jsonPath("$.montoTotal").value(300000.00))
+                .andExpect(jsonPath("$.cantidadCuotas").value(6));
+
+        assertEquals(LocalDate.of(2026, 11, 15),
+                deudaRepository.findById(deuda.getId()).orElseThrow().getFechaPrimeraCuota());
+    }
+
+    @Test
+    @DisplayName("Nueva fecha de primera cuota: deuda ajena responde 403")
+    void fechaPrimeraCuota_ajena() throws Exception {
+        Deuda deuda = deudaRepository.save(deuda(ajeno, "300000.00", 6, null, "0.00"));
+
+        mockMvc.perform(patch("/api/v1/deudas/{id}/fecha-primera-cuota", deuda.getId())
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fechaPrimeraCuota\":\"2026-11-15\"}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @DisplayName("Nueva fecha de primera cuota: deuda cancelada responde 409")
+    void fechaPrimeraCuota_cancelada() throws Exception {
+        Deuda deuda = deuda(usuario, "300000.00", 6, null, "0.00");
+        deuda.setEstado(EstadoDeuda.CANCELADA);
+        deuda = deudaRepository.save(deuda);
+
+        mockMvc.perform(patch("/api/v1/deudas/{id}/fecha-primera-cuota", deuda.getId())
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fechaPrimeraCuota\":\"2026-11-15\"}"))
+                .andExpect(status().isConflict());
     }
 
     private long crearPartida(YearMonth mes, String nombre, Categoria categoria, String monto)

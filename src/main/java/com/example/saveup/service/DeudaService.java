@@ -221,6 +221,31 @@ public class DeudaService {
     }
 
     /**
+     * Fija la fecha de la primera cuota sin tocar las condiciones financieras.
+     *
+     * Permite asociar al plan una deuda creada "Por cuotas" (sin fechas),
+     * incluso si ya tiene pagos: los montos y la imputación no cambian, solo
+     * el calendario de vencimientos. La fecha de la última cuota se deriva al
+     * leer (primera + cantidad de cuotas).
+     */
+    @Transactional
+    public DeudaResponseDTO actualizarFechaPrimeraCuota(Long deudaId, LocalDate fechaPrimeraCuota) {
+        if (fechaPrimeraCuota == null) {
+            throw new DatosInvalidosException("La fecha de la primera cuota es obligatoria.");
+        }
+        Deuda deuda = deudaRepository.findById(deudaId)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda no encontrada con ID: " + deudaId));
+        securityUtils.validarPropietario(deuda.getUsuario().getRut());
+        if (deuda.getEstado() == EstadoDeuda.CANCELADA) {
+            throw new ErrorNegocio(CodigoError.CONFLICTO_REGLA_NEGOCIO,
+                    "No puedes cambiar las fechas de una deuda cancelada.");
+        }
+        deuda.setFechaPrimeraCuota(fechaPrimeraCuota);
+        Deuda actualizada = deudaRepository.save(deuda);
+        return convertirADeudaResponseDTO(actualizada);
+    }
+
+    /**
      * Edición parcial permitida cuando la deuda ya tiene pagos: solo la etiqueta
      * (nombre, descripción, tipo) y {@code cuotasPagadasPrevias}. Recalcula
      * {@code montoPagadoPrevio} desde el cronograma persistido sin tocar las

@@ -18,12 +18,14 @@
 - **Tipo de deuda**: etiqueta (PERSONAL, TIENDA, CREDITO_CONSUMO, EDUCACION, OTRO). No cambia el cálculo.
 - **Cuotas pagadas previas (cuotasPagadasPrevias)**: cuotas que ya se pagaron antes de registrar la deuda en la app. Cuentan como pagadas pero NO generan movimiento ni tocan el saldo.
 - **Calendario de cuotas**: fechas de vencimiento mensuales a partir de la fecha de la primera cuota (mismo día de cada mes, ajustado al último día cuando no exista).
+- **Fecha de primera cuota (fechaPrimeraCuota)**: fecha desde la que se proyecta el calendario. Puede completarse después de crear la deuda con `PATCH /deudas/{id}/fecha-primera-cuota`, incluso si ya tiene pagos, sin cambiar montos, tasas ni cantidad de cuotas; la fecha de la última cuota se deriva al leer.
 - **Imputación de pagos**: forma de repartir lo pagado sobre el cronograma (cuota por cuota; interés, costos y capital en ese orden).
 
 ## Planificación (T10)
 
 - **Plan del mes**: conjunto de partidas y del ingreso de referencia de un mes (`PLAN_MENSUAL`, `/planes/{mes}`). No se cierra nunca; todos los meses son editables.
 - **Partida**: línea del plan con nombre libre, categoría del catálogo y monto planificado (`PARTIDA_PLAN`). Varias partidas pueden compartir categoría; el nombre es único dentro del plan.
+- **Partida vinculada a deuda**: partida asociada a una deuda (`deudaId`) cuyo monto lo calcula la cuota del mes; expone `deudaNombre` para mostrarlo en el plan y su monto no se edita a mano.
 - **Grupo**: agrupación de partidas para ordenar y resumir (`GRUPO_PLAN`). No cambia el dinero; una partida puede quedar sin grupo.
 - **Ingreso de referencia**: ingreso mensual que el usuario declara para calcular el remanente y los porcentajes del plan; puede ser nulo.
 - **Remanente libre**: `ingreso de referencia − planificado total`. Nulo si no hay ingreso.

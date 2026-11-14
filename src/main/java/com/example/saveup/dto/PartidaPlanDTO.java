@@ -52,6 +52,9 @@ public class PartidaPlanDTO {
     @Schema(description = "ID de la deuda vinculada; null si la partida es normal.")
     private Long deudaId;
 
+    @Schema(description = "Nombre de la deuda vinculada; null si la partida es normal.")
+    private String deudaNombre;
+
     @Schema(description = "true si la cuota ya no se puede recalcular y se muestra el último monto guardado.")
     private Boolean vinculoDesactualizado;
 

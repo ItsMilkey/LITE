@@ -2,6 +2,7 @@ package com.example.saveup.controller;
 
 import com.example.saveup.dto.DeudaCreacionDTO;
 import com.example.saveup.dto.DeudaResponseDTO;
+import com.example.saveup.dto.FechaPrimeraCuotaDTO;
 import com.example.saveup.dto.PageResponseDTO;
 import com.example.saveup.dto.PagoDeudaDTO;
 import com.example.saveup.dto.PagoDeudaResponseDTO;
@@ -61,6 +62,21 @@ public class DeudaController {
     public ResponseEntity<DeudaResponseDTO> editarDeuda(@PathVariable Long deudaId,
                                                         @Valid @RequestBody DeudaCreacionDTO dto) {
         return ResponseEntity.ok(deudaService.editarDeuda(deudaId, dto));
+    }
+
+    @PatchMapping("/{deudaId}/fecha-primera-cuota")
+    @Operation(summary = "Actualiza la fecha de la primera cuota",
+            description = """
+                    Fija el calendario de vencimientos sin cambiar montos, tasas ni cantidad de
+                    cuotas. Permite asociar al plan una deuda creada "Por cuotas" (sin fechas),
+                    incluso si ya tiene pagos registrados. La fecha de la última cuota se deriva
+                    al leer. Una deuda cancelada responde 409.""",
+            operationId = "actualizarFechaPrimeraCuota")
+    public ResponseEntity<DeudaResponseDTO> actualizarFechaPrimeraCuota(
+            @PathVariable Long deudaId,
+            @Valid @RequestBody FechaPrimeraCuotaDTO dto) {
+        return ResponseEntity.ok(
+                deudaService.actualizarFechaPrimeraCuota(deudaId, dto.fechaPrimeraCuota()));
     }
 
     @PatchMapping("/{deudaId}/cancelar")

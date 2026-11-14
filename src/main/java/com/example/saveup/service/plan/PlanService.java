@@ -684,6 +684,9 @@ public class PlanService {
             dto.setEstadoCuota(calculada.estadoCuota());
             dto.setGrupoId(calculada.partida().grupoId());
             dto.setDeudaId(calculada.partida().deudaId());
+            dto.setDeudaNombre(entidad == null || entidad.getDeuda() == null
+                    ? null
+                    : entidad.getDeuda().getNombre());
             dto.setVinculoDesactualizado(
                     Boolean.TRUE.equals(vinculosDesactualizados.get(calculada.partida().id())));
             dto.setOrden(calculada.partida().orden());
