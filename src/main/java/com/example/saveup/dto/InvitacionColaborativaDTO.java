@@ -21,5 +21,8 @@ public record InvitacionColaborativaDTO(
         LocalDate fechaLimite,
         EstadoInvitacionColaborativa estado,
         Date expiraEn,
-        String codigo) {
+        String codigo,
+        String acreedorExterno,
+        BigDecimal montoTotal,
+        BigDecimal responsabilidadInvitada) {
 }

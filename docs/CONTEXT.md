@@ -34,12 +34,22 @@ Mapa vivo del backend; se actualiza al terminar cada tarea. La documentación co
   permisoEdicionCompartida?, estadoCompartida?) — la meta 'Ahorros' por defecto sigue siendo individual y protegida.
 - PARTICIPANTE_META(id, meta, usuario, estado PENDIENTE|ACTIVO|SALIO, permisoEdicion SOLO_CREADOR|TODOS).
 - DEUDA_DIRECTA(id, nombre, descripcion?, montoOriginal, saldoPendiente, deudor?, acreedor?,
-  creador, creadorEsDeudor, permisoEdicion, estado PENDIENTE|ACTIVA|PAGADA|CONDONADA).
-- INVITACION_COLABORATIVA(id, codigoHash SHA-256, tipoRecurso META|DEUDA_DIRECTA, recursoId,
-  emailInvitado, creador, permisoEdicion, estado, creadoEn, expiraEn, aceptadoPor?).
+  creador, creadorEsDeudor, permisoEdicion, estado PENDIENTE|ACTIVA|PAGADA|CONDONADA;
+  origenDeudaGrupalId? y origenOperacionId? — procedencia cuando nace de un adelanto, T12).
+- DEUDA_GRUPAL(id, nombre, descripcion?, acreedorExterno (texto libre), montoTotal, saldoPendiente,
+  creador, permisoEdicion, estado PENDIENTE|ACTIVA|SALDADA|CANCELADA) — T12: deuda compartida con un
+  tercero. PARTICIPANTE_DEUDA_GRUPAL(deuda, usuario, estado ACTIVO|SALIO, responsabilidadOriginal fija,
+  responsabilidadPendiente ≥ 0, puede superar la original tras reasignaciones). CUOTA_DEUDA_GRUPAL
+  (deuda, numero, monto, fechaVencimiento): calendario descriptivo que NO registra pagos.
+- INVITACION_COLABORATIVA(id, codigoHash SHA-256, tipoRecurso META|DEUDA_DIRECTA|DEUDA_GRUPAL,
+  recursoId, emailInvitado, creador, permisoEdicion, estado, creadoEn, expiraEn, aceptadoPor?,
+  responsabilidadInvitada? — solo DEUDA_GRUPAL: la que se fija al aceptar).
 - OPERACION_COLABORATIVA(id, recurso, tipo APORTE_META|GASTO_META|RETIRO_META|PAGO_DEUDA|
-  CONDONACION|CAMBIO_FINANCIERO, monto, registradoPor, atribuidoA?, estado PENDIENTE|CONFIRMADO|RECHAZADO).
-  ASIGNACION_GASTO_META conserva el prorrateo por participante; CONFIRMACION_COLABORATIVA registra
+  CONDONACION|CAMBIO_FINANCIERO|PAGO_GRUPAL|CAMBIO_REPARTO|SALIDA_DEUDA, monto, registradoPor,
+  atribuidoA?, estado PENDIENTE|CONFIRMADO|RECHAZADO).
+  ASIGNACION_GASTO_META conserva el prorrateo por participante; IMPUTACION_PAGO_GRUPAL guarda cuánto
+  reduce cada pago la responsabilidad de cada persona; CAMBIO_RESPONSABILIDAD_GRUPAL guarda el nuevo
+  pendiente propuesto en repartos y salidas; CONFIRMACION_COLABORATIVA registra
   cada respuesta y ACTIVIDAD_COLABORATIVA mantiene la bandeja persistida.
 - DEUDA(id, nombre, descripcion?, montoTotal, cantidadCuotas, estado PENDIENTE|PAGADA|CANCELADA, fechaCreacion, usuario,
   tipoDeuda PERSONAL|TIENDA|CREDITO_CONSUMO|EDUCACION|OTRO, modalidadCalculo SIN_INTERES|TASA_CONOCIDA|CUOTA_CONOCIDA,
@@ -95,6 +105,20 @@ Mapa vivo del backend; se actualiza al terminar cada tarea. La documentación co
   GET actividad/me y PATCH actividad/{id}/leida. Invitaciones ligadas al correo, de un solo uso,
   código opaco guardado como hash y vigencia de 7 días. Los canales de esta fase son la bandeja in-app;
   no se envía correo ni push.
+- /api/v1/colaboraciones (T12, fase 2 — deuda compartida con un acreedor externo):
+  POST deudas-grupales (nombre, acreedorExterno, montoTotal, permisoEdicion, participantes
+  [{email, monto}] —incluye al creador; 2 a 10, suma exacta al total— y cuotas? [{monto, fechaVencimiento}]
+  opcionales, suma exacta), GET deudas-grupales/me; PATCH deudas-grupales/{id}/cancelar (solo creador,
+  solo PENDIENTE); POST deudas-grupales/{id}/pagos ({monto, descripcion, imputaciones [{email, monto}]}:
+  la parte imputada a quien paga se aplica de inmediato —saldo con el acreedor, PAGO_DEUDA del pagador y
+  su responsabilidad—, la imputada a otros queda PENDIENTE hasta su confirmación);
+  PUT deudas-grupales/{id}/repartos (nuevo reparto del total pendiente, confirmación de los demás);
+  POST deudas-grupales/{id}/salir (reasignaciones [{email, monto}] que sumen el pendiente de quien sale;
+  sin pendiente es inmediata; confirmación de los afectados);
+  POST deudas-grupales/{id}/operaciones/{opId}/adelantos (deuda directa autogenerada por la diferencia
+  que desembolsó el pagador, la contraparte la acepta con la invitación); GET deudas-grupales/{id}/historial.
+  Una operación pendiente bloquea nuevas operaciones sobre la misma deuda. El total es fijo: los
+  intereses o cargos del acreedor quedan fuera de alcance (se registran como otra deuda).
 - /api/v1/deudas: POST · GET me · GET {id} · POST {id}/pagar · PUT {id} · PATCH {id}/cancelar · PATCH {id}/fecha-primera-cuota
   (T10d: fija `fechaPrimeraCuota` sin tocar montos, tasas ni cantidad de cuotas; permite asociar al plan deudas
   creadas "Por cuotas" o que ya tienen pagos; `fechaUltimaCuota` se deriva al leer; deuda cancelada → 409,
@@ -193,6 +217,7 @@ el mismo UUID queda en el log con la traza. Los 4xx se registran a INFO con stat
 - Detalle e historial (T3): GET /api/v1/deudas/{id} devuelve la ficha enriquecida y valida propiedad (ajena → 403), igual que /amortizacion y el resto del módulo (SecurityUtils.validarPropietario, AccessDeniedException → 403; nunca SecurityException). GET /api/v1/deudas/{id}/pagos es paginado (fecha desc) y devuelve {id, fecha, monto (positivo), capital, interes, costos, descripcion}; el desglose de cada pago se calcula en memoria como imputación acumulada tras ese pago − la del anterior (base = cuotas previas), no se persiste y usa una sola consulta de pagos. GET /api/v1/deudas/{id}/amortizacion agrega por cuota estado (PAGADA|PARCIAL|PENDIENTE), montoPagado y previa vía ImputacionPagos. CuotaSimulacionDTO se arma con el mapper compartido `CuotaSimulacionDTO.from(tabla, fechas)`, usado por el simulador y el detalle de deuda.
 - PAGO_DEUDA puede crearse por /api/v1/deudas/{id}/pagar y por POST /api/v1/movimientos, pero ambas rutas terminan en DeudaService.registrarPago: mismo movimiento (negativo, por SignoMovimiento) y mismo estado de deuda.
 - Colaboraciones T11 (fase 1): las metas compartidas usan MOVIMIENTO para aportes (ABONO_META) y devoluciones (RETIRO_META); un gasto de meta solo reduce el fondo compartido y conserva su reparto en ASIGNACION_GASTO_META, sin volver a reducir saldos personales. El reparto usa aportes netos, centavos y los centavos residuales van primero al mayor saldo atribuible (empate por RUT). Una operación atribuida a otra persona queda PENDIENTE hasta su confirmación, sin movimiento ni efecto financiero; el rechazo conserva historial sin cambiar saldo. Pago propio del deudor en deuda directa se aplica de inmediato; registrado por otra persona requiere confirmación del deudor y crea PAGO_DEUDA (deudor) + INGRESO_GENERAL (acreedor). Condonación y propuestas financieras requieren aprobación bilateral/unánime. Las invitaciones se vinculan al correo normalizado, duran 7 días, son revocables y solo persisten el hash SHA-256 del código opaco. Las notificaciones de esta fase quedan en bandeja in-app; no se envía correo ni push.
+- Colaboraciones T12 (fase 2): la deuda grupal refleja la obligación con el acreedor externo sin tocar efectivo al registrarla; el saldo con el acreedor solo baja con pagos reales (PAGO_GRUPAL) y queda SALDADA al llegar a cero. Un pago es un hecho de quien desembolsa: el movimiento PAGO_DEUDA del pagador, la baja del saldo externo y su parte imputada se aplican al registrarlo; las partes imputadas a otros solo reducen su responsabilidad tras confirmar, y el rechazo no revierte los hechos. Las imputaciones suman el monto exacto y no superan la responsabilidad pendiente de cada persona. El reparto (CAMBIO_REPARTO) cubre a todos los activos, suma el total pendiente y lo confirman los demás; la salida (SALIDA_DEUDA) reasigna el pendiente explícito y la confirman los afectados —quien sale queda SALIO con pendiente 0 y el historial sigue accesible—; la creadora no sale. El adelanto de un pago confirmado se propone solo por quien desembolsó y genera una deuda directa (TODOS, acreedor=pagador) que la otra persona acepta; un adelanto por persona y pago no se repite. Una operación PENDIENTE bloquea nuevas operaciones sobre la misma deuda (los repartos no se encimpan). El total de la deuda es fijo: los cargos o intereses del acreedor se registran como otra deuda.
 - Ejecución presupuestaria: presupuesto = ingresos del mes × %; gasto real = GASTO_GENERAL y PAGO_DEUDA clasificados por categoria.tipoPresupuesto; ahorroRealizado = SUM de ABONO_META del mes.
 - Presupuesto por categoría e historial (T5): PresupuestoService calcula el mes completo en la ventana semiabierta [inicioDeMes, inicioDeMesSiguiente) de FechasMovimiento. GET/PUT /categorias/me lee/reemplaza el conjunto de límites (PUT valida que cada categoría exista, que el límite sea > 0 y que no haya categorías repetidas; si no → 400) siempre por el RUT del token. GET /categorias/ejecucion/me devuelve por categoría {categoria, limite, gastado, porcentajeUsado, estado}: gastado = suma en abs de GASTO_GENERAL y PAGO_DEUDA de esa categoría en el mes; estado = EstadoEjecucion.desde(gastado, limite) (comparación exacta por multiplicación cruzada, sin redondear el porcentaje) → BAJO_EL_PLAN (<80 %), CERCA_DEL_PLAN (80 %–100 % inclusive) o SOBRE_EL_PLAN (>100 %). Los estados son neutros e informativos; el 100 % exacto es CERCA_DEL_PLAN. GET /historial/me?desde&hasta (YYYY-MM, inclusivos) reutiliza calcularEjecucionGeneral mes a mes (no duplica el cálculo); máximo 24 meses, rango invertido o formato inválido → 400. Un mes sin ingresos devuelve ceros (sin dividir por 0). POST /me exige necesidades + deseos + ahorro = 100.00 con compareTo y ningún porcentaje negativo; PresupuestoService concentra el guardado y responde ConfiguracionPresupuestoResponseDTO (no la entidad).
 - Contrato de datos para móviles (T8a): la zona del negocio es America/Santiago como constante de FechasMovimiento (sin ZoneId.systemDefault()); los instantes (Movimiento.fecha, Deuda.fechaCreacion, Usuario.fechaRegistro, PlanMensual.creadoEn/actualizadoEn) se serializan ISO-8601 en UTC con sufijo Z y las fechas de calendario (LocalDate, incluida MetaAhorro.fechaLimite) como yyyy-MM-dd. JVM (-Duser.timezone=UTC), Hibernate (hibernate.jdbc.time_zone=UTC) y Jackson (spring.jackson.time-zone=UTC) persisten en UTC; los tests corren con -Duser.timezone=${test.timezone} (UTC por defecto). Dinero: número JSON con máximo 13 enteros + 2 decimales en todos los DTO de entrada (@Digits(13,2)); el servidor es la única fuente de aritmética y las tasas quedan fuera de esa regla.
@@ -242,7 +267,7 @@ el mismo UUID queda en el log con la traza. Los 4xx se registran a INFO con stat
   suma un intento; un login exitoso resetea el contador. Contador en memoria del proceso (una instancia en Render);
   al escalar horizontalmente mover la caché a Redis. El 429 se documenta en el contrato vía el customizer de
   OpenApiConfig por operationId="loginUsuario".
-- Esquema: 23 tablas tras V18; V1–V17 (ver historial) y V18 (T11 fase 1: participantes de metas, invitaciones con hash/expiración, deudas directas, operaciones, reparto de gastos, confirmaciones y bandeja de actividad; restricciones, índices y RLS).
+- Esquema: 28 tablas tras V19; V1-V17 (ver historial), V18 (T11 fase 1: participantes de metas, invitaciones con hash/expiración, deudas directas, operaciones, reparto de gastos, confirmaciones y bandeja de actividad) y V19 (T12 fase 2: deuda grupal con acreedor externo, participantes con responsabilidad, cuotas descriptivas, imputaciones de pago, cambios de responsabilidad, responsabilidad invitada y procedencia de adelantos; restricciones, índices y RLS).
 
 ## Visión del módulo de deudas
 Dos usos con un mismo motor de cálculo: (1) simular un endeudamiento antes de contraerlo (cuánto cuesta, por cuánto tiempo, efecto de tasa y plazo, con fines de decisión y educación financiera) y (2) llevar la deuda real al detalle (cuánto falta, historial de pagos). Una deuda guardada = condiciones de una simulación + pagos.

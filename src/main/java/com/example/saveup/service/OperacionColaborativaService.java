@@ -2,10 +2,14 @@ package com.example.saveup.service;
 
 import com.example.saveup.dto.DecisionOperacionColaborativaDTO;
 import com.example.saveup.dto.AtribucionMetaDTO;
+import com.example.saveup.dto.MontoParticipanteDTO;
 import com.example.saveup.dto.OperacionColaborativaDTO;
 import com.example.saveup.dto.ProponerCambioDeudaDirectaDTO;
 import com.example.saveup.dto.ProponerCambioMetaDTO;
+import com.example.saveup.dto.ProponerCambioRepartoDTO;
 import com.example.saveup.dto.RegistrarOperacionColaborativaDTO;
+import com.example.saveup.dto.RegistrarPagoGrupalDTO;
+import com.example.saveup.dto.SalirDeudaGrupalDTO;
 import com.example.saveup.error.CodigoError;
 import com.example.saveup.error.ErrorNegocio;
 import com.example.saveup.model.*;
@@ -38,6 +42,10 @@ public class OperacionColaborativaService {
     private final UsuarioRepository usuarioRepository;
     private final MovimientoRepository movimientoRepository;
     private final CategoriaRepository categoriaRepository;
+    private final DeudaGrupalRepository deudaGrupalRepository;
+    private final ParticipanteDeudaGrupalRepository participanteGrupalRepository;
+    private final ImputacionPagoGrupalRepository imputacionRepository;
+    private final CambioResponsabilidadGrupalRepository cambioResponsabilidadRepository;
     private final SecurityUtils securityUtils;
 
     public OperacionColaborativaService(OperacionColaborativaRepository operacionRepository,
@@ -51,6 +59,10 @@ public class OperacionColaborativaService {
                                         UsuarioRepository usuarioRepository,
                                         MovimientoRepository movimientoRepository,
                                         CategoriaRepository categoriaRepository,
+                                        DeudaGrupalRepository deudaGrupalRepository,
+                                        ParticipanteDeudaGrupalRepository participanteGrupalRepository,
+                                        ImputacionPagoGrupalRepository imputacionRepository,
+                                        CambioResponsabilidadGrupalRepository cambioResponsabilidadRepository,
                                         SecurityUtils securityUtils) {
         this.operacionRepository = operacionRepository;
         this.participanteRepository = participanteRepository;
@@ -63,6 +75,10 @@ public class OperacionColaborativaService {
         this.usuarioRepository = usuarioRepository;
         this.movimientoRepository = movimientoRepository;
         this.categoriaRepository = categoriaRepository;
+        this.deudaGrupalRepository = deudaGrupalRepository;
+        this.participanteGrupalRepository = participanteGrupalRepository;
+        this.imputacionRepository = imputacionRepository;
+        this.cambioResponsabilidadRepository = cambioResponsabilidadRepository;
         this.securityUtils = securityUtils;
     }
 
@@ -317,6 +333,222 @@ public class OperacionColaborativaService {
         participante.setEstado(EstadoParticipanteMeta.SALIO);
     }
 
+    /**
+     * Pago real a un acreedor externo con imputación de responsabilidades.
+     *
+     * Refleja hechos: el importe salió del bolsillo de quien registra, así
+     * que el saldo con el acreedor y la parte propia se aplican de inmediato.
+     * Lo imputado a otras personas queda pendiente hasta su confirmación.
+     */
+    @Transactional
+    public OperacionColaborativaDTO registrarPagoGrupal(Long deudaId, RegistrarPagoGrupalDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaGrupal deuda = deudaGrupalActiva(deudaId, actor);
+        ParticipanteDeudaGrupal pagador = participanteActivoGrupal(deudaId, actor);
+        BigDecimal monto = dto.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+        if (monto.compareTo(deuda.getSaldoPendiente()) > 0) {
+            throw new ErrorNegocio(CodigoError.DEUDA_SOBREPAGO,
+                    "El pago supera lo pendiente con el acreedor externo.");
+        }
+
+        Map<String, BigDecimal> imputaciones = new LinkedHashMap<>();
+        for (RegistrarPagoGrupalDTO.ImputacionDTO imputacion : dto.imputaciones()) {
+            Usuario usuario = usuarioRepository.findByEmailIgnoreCase(imputacion.email().trim())
+                    .orElseThrow(() -> new EntityNotFoundException("No se encontró a la persona imputada."));
+            ParticipanteDeudaGrupal participante = participanteActivoGrupal(deudaId, usuario);
+            BigDecimal parte = imputacion.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+            if (imputaciones.containsKey(participante.getUsuario().getRut())) {
+                throw datosInvalidos("Cada persona puede aparecer una sola vez en la imputación.");
+            }
+            if (parte.compareTo(participante.getResponsabilidadPendiente()) > 0) {
+                throw datosInvalidos("La imputación supera la responsabilidad pendiente de "
+                        + nombre(participante.getUsuario()) + ".");
+            }
+            imputaciones.put(participante.getUsuario().getRut(), parte);
+        }
+        BigDecimal suma = imputaciones.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (suma.compareTo(monto) != 0) {
+            throw datosInvalidos("Las imputaciones deben sumar exactamente el monto del pago.");
+        }
+        BigDecimal partePropia = imputaciones.getOrDefault(actor.getRut(), BigDecimal.ZERO);
+        boolean imputaAOtros = imputaciones.size() > (partePropia.signum() > 0 ? 1 : 0);
+
+        OperacionColaborativa op = new OperacionColaborativa();
+        op.setTipoRecurso(TipoRecursoColaborativo.DEUDA_GRUPAL);
+        op.setRecursoId(deudaId);
+        op.setTipoOperacion(TipoOperacionColaborativa.PAGO_GRUPAL);
+        op.setMonto(monto);
+        op.setDescripcion(dto.descripcion().trim());
+        op.setRegistradoPor(actor);
+        op.setEstado(imputaAOtros ? EstadoOperacionColaborativa.PENDIENTE
+                : EstadoOperacionColaborativa.CONFIRMADO);
+        operacionRepository.save(op);
+
+        for (Map.Entry<String, BigDecimal> entry : imputaciones.entrySet()) {
+            Usuario imputado = usuarioRepository.findById(entry.getKey()).orElseThrow();
+            ImputacionPagoGrupal fila = new ImputacionPagoGrupal();
+            fila.setOperacion(op);
+            fila.setUsuario(imputado);
+            fila.setMonto(entry.getValue());
+            imputacionRepository.save(fila);
+        }
+
+        // Efectos inmediatos del pago real: el acreedor recibió el importe y
+        // salió del bolsillo de quien desembolsó.
+        deuda.setSaldoPendiente(deuda.getSaldoPendiente().subtract(monto));
+        if (deuda.getSaldoPendiente().signum() == 0) {
+            deuda.setEstado(EstadoDeudaGrupal.SALDADA);
+        }
+        crearMovimiento(actor, null, TipoMovimiento.PAGO_DEUDA, monto, op.getDescripcion());
+        if (partePropia.signum() > 0) {
+            pagador.setResponsabilidadPendiente(pagador.getResponsabilidadPendiente().subtract(partePropia));
+        }
+
+        if (imputaAOtros) {
+            List<Usuario> confirman = imputaciones.keySet().stream()
+                    .filter(rut -> !rut.equals(actor.getRut()))
+                    .map(rut -> usuarioRepository.findById(rut).orElseThrow())
+                    .toList();
+            solicitarConfirmacion(op, confirman);
+        }
+        notificarParticipantesGrupal(op, deudaId);
+        return convertir(op);
+    }
+
+    /**
+     * Propone un nuevo reparto de las responsabilidades pendientes. El
+     * reparto cubre a cada participante activo, suma el total pendiente
+     * vigente y requiere la confirmación de todos los demás.
+     */
+    @Transactional
+    public OperacionColaborativaDTO proponerCambioReparto(Long deudaId, ProponerCambioRepartoDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaGrupal deuda = deudaGrupalActiva(deudaId, actor);
+        validarPermisoEdicion(deuda, actor);
+        List<ParticipanteDeudaGrupal> activos = participantesGrupalesActivos(deudaId);
+        BigDecimal totalPendiente = activos.stream()
+                .map(ParticipanteDeudaGrupal::getResponsabilidadPendiente)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+        if (totalPendiente.signum() == 0) {
+            throw datosInvalidos("No queda responsabilidad pendiente por repartir.");
+        }
+
+        Map<String, BigDecimal> propuestas = new LinkedHashMap<>();
+        for (ProponerCambioRepartoDTO.ResponsabilidadDTO responsabilidad : dto.responsabilidades()) {
+            Usuario usuario = usuarioRepository.findByEmailIgnoreCase(responsabilidad.email().trim())
+                    .orElseThrow(() -> new EntityNotFoundException("No se encontró a la persona indicada."));
+            ParticipanteDeudaGrupal participante = participanteActivoGrupal(deudaId, usuario);
+            if (propuestas.containsKey(participante.getUsuario().getRut())) {
+                throw datosInvalidos("Cada persona puede aparecer una sola vez en el reparto.");
+            }
+            propuestas.put(participante.getUsuario().getRut(),
+                    responsabilidad.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+        }
+        if (propuestas.size() != activos.size()) {
+            throw datosInvalidos("El reparto debe incluir a cada participante activo.");
+        }
+        BigDecimal suma = propuestas.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (suma.compareTo(totalPendiente) != 0) {
+            throw datosInvalidos("El reparto debe sumar el total pendiente (" + totalPendiente + ").");
+        }
+
+        OperacionColaborativa op = nuevaPropuestaGrupal(deudaId, totalPendiente,
+                "Propuesta de nuevo reparto de responsabilidades", actor,
+                TipoOperacionColaborativa.CAMBIO_REPARTO);
+        guardarCambiosResponsabilidad(op, propuestas);
+        List<Usuario> aprobadores = activos.stream()
+                .map(ParticipanteDeudaGrupal::getUsuario)
+                .filter(u -> !u.getRut().equals(actor.getRut()))
+                .toList();
+        if (!aprobadores.isEmpty()) {
+            solicitarConfirmacion(op, aprobadores);
+        } else {
+            aplicarGrupal(op);
+            op.setEstado(EstadoOperacionColaborativa.CONFIRMADO);
+        }
+        notificarParticipantesGrupal(op, deudaId);
+        return convertir(op);
+    }
+
+    /**
+     * Salida de una deuda grupal. Quien sale reasigna su responsabilidad
+     * pendiente a otros participantes activos; los afectados confirman.
+     * Sin responsabilidad pendiente, la salida es inmediata.
+     */
+    @Transactional
+    public OperacionColaborativaDTO salirDeudaGrupal(Long deudaId, SalirDeudaGrupalDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaGrupal deuda = deudaGrupalActiva(deudaId, actor);
+        if (deuda.getCreador().getRut().equals(actor.getRut())) {
+            throw conflicto("La persona creadora no puede salir de la deuda compartida.");
+        }
+        ParticipanteDeudaGrupal leaver = participanteActivoGrupal(deudaId, actor);
+        boolean tieneConfirmacionesPendientes = confirmacionRepository
+                .findByUsuarioRutAndEstado(actor.getRut(), EstadoConfirmacionColaborativa.PENDIENTE)
+                .stream().anyMatch(c -> c.getOperacion().getTipoRecurso() == TipoRecursoColaborativo.DEUDA_GRUPAL
+                        && c.getOperacion().getRecursoId().equals(deudaId));
+        if (tieneConfirmacionesPendientes) {
+            throw conflicto("Responde las confirmaciones pendientes antes de salir de la deuda.");
+        }
+        BigDecimal pendiente = leaver.getResponsabilidadPendiente()
+                .setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+        List<SalirDeudaGrupalDTO.ReasignacionDTO> reasignaciones =
+                dto.reasignaciones() == null ? List.of() : dto.reasignaciones();
+
+        Map<String, BigDecimal> propuestas = new LinkedHashMap<>();
+        propuestas.put(actor.getRut(), BigDecimal.ZERO.setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+        if (pendiente.signum() == 0) {
+            if (!reasignaciones.isEmpty()) {
+                throw datosInvalidos("No tienes responsabilidad pendiente: la salida no necesita reasignaciones.");
+            }
+        } else {
+            if (reasignaciones.isEmpty()) {
+                throw datosInvalidos("Indica a quién se reasigna tu responsabilidad pendiente.");
+            }
+            BigDecimal suma = BigDecimal.ZERO;
+            for (SalirDeudaGrupalDTO.ReasignacionDTO reasignacion : reasignaciones) {
+                Usuario usuario = usuarioRepository.findByEmailIgnoreCase(reasignacion.email().trim())
+                        .orElseThrow(() -> new EntityNotFoundException("No se encontró a la persona indicada."));
+                ParticipanteDeudaGrupal participante = participanteActivoGrupal(deudaId, usuario);
+                if (participante.getUsuario().getRut().equals(actor.getRut())) {
+                    throw datosInvalidos("No puedes reasignarte tu propia responsabilidad.");
+                }
+                if (propuestas.containsKey(participante.getUsuario().getRut())) {
+                    throw datosInvalidos("Cada persona puede aparecer una sola vez en la reasignación.");
+                }
+                BigDecimal nuevo = participante.getResponsabilidadPendiente()
+                        .add(reasignacion.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+                propuestas.put(participante.getUsuario().getRut(), nuevo);
+                suma = suma.add(reasignacion.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+            }
+            if (suma.compareTo(pendiente) != 0) {
+                throw datosInvalidos("Las reasignaciones deben sumar tu responsabilidad pendiente ("
+                        + pendiente + ").");
+            }
+        }
+
+        OperacionColaborativa op = nuevaPropuestaGrupal(deudaId, pendiente,
+                pendiente.signum() == 0
+                        ? "Salida de la deuda sin responsabilidad pendiente"
+                        : "Propuesta de salida con reasignación de responsabilidad",
+                actor, TipoOperacionColaborativa.SALIDA_DEUDA);
+        guardarCambiosResponsabilidad(op, propuestas);
+
+        if (pendiente.signum() == 0) {
+            aplicarGrupal(op);
+            op.setEstado(EstadoOperacionColaborativa.CONFIRMADO);
+        } else {
+            List<Usuario> afectados = propuestas.keySet().stream()
+                    .filter(rut -> !rut.equals(actor.getRut()))
+                    .map(rut -> usuarioRepository.findById(rut).orElseThrow())
+                    .toList();
+            solicitarConfirmacion(op, afectados);
+        }
+        notificarParticipantesGrupal(op, deudaId);
+        return convertir(op);
+    }
+
     private OperacionColaborativa nuevaOperacion(TipoRecursoColaborativo recurso, Long recursoId,
                                                  TipoOperacionColaborativa tipo,
                                                  RegistrarOperacionColaborativaDTO dto,
@@ -438,6 +670,11 @@ public class OperacionColaborativaService {
                 }
                 default -> throw new IllegalStateException("Tipo de operación incompatible con una meta.");
             }
+            return;
+        }
+
+        if (op.getTipoRecurso() == TipoRecursoColaborativo.DEUDA_GRUPAL) {
+            aplicarGrupal(op);
             return;
         }
 
@@ -621,9 +858,152 @@ public class OperacionColaborativaService {
     }
 
     private void validarParticipacion(TipoRecursoColaborativo tipo, Long id, Usuario actor) {
-        if (tipo == TipoRecursoColaborativo.META) validarMiembroMeta(id, actor);
-        else validarMiembroDeuda(deudaRepository.findById(id)
-                .orElseThrow(() -> new EntityNotFoundException("Deuda directa no encontrada.")), actor);
+        switch (tipo) {
+            case META -> validarMiembroMeta(id, actor);
+            case DEUDA_DIRECTA -> validarMiembroDeuda(deudaRepository.findById(id)
+                    .orElseThrow(() -> new EntityNotFoundException("Deuda directa no encontrada.")), actor);
+            case DEUDA_GRUPAL -> validarMiembroGrupal(id, actor);
+        }
+    }
+
+    /**
+     * Acceso de lectura (historial y detalle): alcanza con haber
+     * pertenecido a la deuda compartida, aunque ya haya salido.
+     */
+    private void validarMiembroGrupal(Long deudaId, Usuario actor) {
+        if (participanteGrupalRepository.findByDeudaIdAndUsuarioRut(deudaId, actor.getRut()).isEmpty()) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+    }
+
+    private void validarPermisoEdicion(DeudaGrupal deuda, Usuario actor) {
+        if (deuda.getPermisoEdicion() == PermisoEdicionCompartida.SOLO_CREADOR
+                && !deuda.getCreador().getRut().equals(actor.getRut())) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+    }
+
+    private DeudaGrupal deudaGrupalActiva(Long deudaId, Usuario actor) {
+        DeudaGrupal deuda = deudaGrupalRepository.findByIdForUpdate(deudaId)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda compartida no encontrada."));
+        validarMiembroGrupal(deudaId, actor);
+        if (deuda.getEstado() != EstadoDeudaGrupal.ACTIVA) {
+            throw conflicto("La deuda compartida no está activa.");
+        }
+        if (tieneOperacionPendiente(TipoRecursoColaborativo.DEUDA_GRUPAL, deudaId)) {
+            throw conflicto("Resuelve la operación pendiente antes de registrar otra sobre esta deuda.");
+        }
+        return deuda;
+    }
+
+    private ParticipanteDeudaGrupal participanteActivoGrupal(Long deudaId, Usuario usuario) {
+        return participanteGrupalRepository.findByDeudaIdAndUsuarioRut(deudaId, usuario.getRut())
+                .filter(p -> p.getEstado() == EstadoParticipanteDeudaGrupal.ACTIVO)
+                .orElseThrow(() -> new ErrorNegocio(CodigoError.PROHIBIDO,
+                        "La persona no es participante activo de la deuda compartida."));
+    }
+
+    private List<ParticipanteDeudaGrupal> participantesGrupalesActivos(Long deudaId) {
+        return participanteGrupalRepository.findByDeudaIdAndEstado(deudaId,
+                EstadoParticipanteDeudaGrupal.ACTIVO);
+    }
+
+    private OperacionColaborativa nuevaPropuestaGrupal(Long deudaId, BigDecimal montoActual,
+                                                       String descripcion, Usuario actor,
+                                                       TipoOperacionColaborativa tipo) {
+        OperacionColaborativa op = new OperacionColaborativa();
+        op.setTipoRecurso(TipoRecursoColaborativo.DEUDA_GRUPAL);
+        op.setRecursoId(deudaId);
+        op.setTipoOperacion(tipo);
+        op.setMonto(montoActual.setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+        op.setDescripcion(descripcion);
+        op.setRegistradoPor(actor);
+        op.setEstado(EstadoOperacionColaborativa.PENDIENTE);
+        return operacionRepository.save(op);
+    }
+
+    private void guardarCambiosResponsabilidad(OperacionColaborativa op, Map<String, BigDecimal> propuestas) {
+        for (Map.Entry<String, BigDecimal> entry : propuestas.entrySet()) {
+            Usuario usuario = usuarioRepository.findById(entry.getKey()).orElseThrow();
+            CambioResponsabilidadGrupal fila = new CambioResponsabilidadGrupal();
+            fila.setOperacion(op);
+            fila.setUsuario(usuario);
+            fila.setNuevoPendiente(entry.getValue().setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+            cambioResponsabilidadRepository.save(fila);
+        }
+    }
+
+    /**
+     * Aplica una operación confirmada de una deuda grupal. Los efectos del
+     * pago que ya eran hechos (saldo con el acreedor, parte propia y
+     * movimiento de quien desembolsó) se aplicaron al registrarlo; aquí
+     * solo se aplican los efectos sujetos a confirmación.
+     */
+    private void aplicarGrupal(OperacionColaborativa op) {
+        DeudaGrupal deuda = deudaGrupalRepository.findByIdForUpdate(op.getRecursoId())
+                .orElseThrow(() -> new EntityNotFoundException("Deuda compartida no encontrada."));
+        validarMiembroGrupal(deuda.getId(), op.getRegistradoPor());
+        if (deuda.getEstado() != EstadoDeudaGrupal.ACTIVA) {
+            throw conflicto("La deuda compartida ya no está activa.");
+        }
+        switch (op.getTipoOperacion()) {
+            case PAGO_GRUPAL -> {
+                for (ImputacionPagoGrupal imputacion : imputacionRepository.findByOperacionId(op.getId())) {
+                    Usuario imputado = imputacion.getUsuario();
+                    if (imputado.getRut().equals(op.getRegistradoPor().getRut())) continue;
+                    ParticipanteDeudaGrupal participante =
+                            participanteActivoGrupal(deuda.getId(), imputado);
+                    BigDecimal nuevo = participante.getResponsabilidadPendiente()
+                            .subtract(imputacion.getMonto());
+                    if (nuevo.signum() < 0) {
+                        throw conflicto("La responsabilidad de " + nombre(imputado)
+                                + " cambió y ya no alcanza para aplicar la imputación.");
+                    }
+                    participante.setResponsabilidadPendiente(nuevo);
+                }
+            }
+            case CAMBIO_REPARTO, SALIDA_DEUDA -> {
+                for (CambioResponsabilidadGrupal cambio
+                        : cambioResponsabilidadRepository.findByOperacionId(op.getId())) {
+                    ParticipanteDeudaGrupal participante = participanteGrupalRepository
+                            .findByDeudaIdAndUsuarioRut(deuda.getId(), cambio.getUsuario().getRut())
+                            .orElseThrow(() -> new EntityNotFoundException(
+                                    "Participante de la deuda compartida no encontrado."));
+                    if (cambio.getUsuario().getRut().equals(op.getRegistradoPor().getRut())
+                            && op.getTipoOperacion() == TipoOperacionColaborativa.SALIDA_DEUDA) {
+                        if (participante.getEstado() != EstadoParticipanteDeudaGrupal.ACTIVO) {
+                            throw conflicto("Ya saliste de esta deuda compartida.");
+                        }
+                        participante.setResponsabilidadPendiente(
+                                BigDecimal.ZERO.setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+                        participante.setEstado(EstadoParticipanteDeudaGrupal.SALIO);
+                    } else {
+                        if (participante.getEstado() != EstadoParticipanteDeudaGrupal.ACTIVO) {
+                            throw conflicto("Un participante afectado ya no está activo.");
+                        }
+                        participante.setResponsabilidadPendiente(cambio.getNuevoPendiente());
+                    }
+                }
+            }
+            default -> throw new IllegalStateException(
+                    "Tipo de operación incompatible con una deuda compartida.");
+        }
+    }
+
+    private void notificarParticipantesGrupal(OperacionColaborativa op, Long deudaId) {
+        boolean esCambio = op.getTipoOperacion() == TipoOperacionColaborativa.CAMBIO_REPARTO
+                || op.getTipoOperacion() == TipoOperacionColaborativa.SALIDA_DEUDA;
+        for (ParticipanteDeudaGrupal miembro : participantesGrupalesActivos(deudaId)) {
+            if (miembro.getUsuario().getRut().equals(op.getRegistradoPor().getRut())) continue;
+            if (confirmacionRepository.findByOperacionIdAndUsuarioRut(op.getId(),
+                    miembro.getUsuario().getRut()).isPresent()) continue;
+            guardarActividad(miembro.getUsuario(), op.getEstado() == EstadoOperacionColaborativa.PENDIENTE
+                    ? (esCambio ? TipoActividadColaborativa.CAMBIO_PENDIENTE
+                            : TipoActividadColaborativa.MOVIMIENTO_PENDIENTE)
+                    : (esCambio ? TipoActividadColaborativa.CAMBIO_CONFIRMADO
+                            : TipoActividadColaborativa.MOVIMIENTO_CONFIRMADO),
+                    op, false);
+        }
     }
 
     private void validarMiembroMeta(Long metaId, Usuario actor) {
@@ -704,11 +1084,25 @@ public class OperacionColaborativaService {
                     .map(a -> new AtribucionMetaDTO(nombre(a.getUsuario()), a.getMonto()))
                     .toList()
                 : List.of();
+        List<MontoParticipanteDTO> imputacionesPago = op.getTipoOperacion() == TipoOperacionColaborativa.PAGO_GRUPAL
+                ? imputacionRepository.findByOperacionId(op.getId()).stream()
+                    .map(i -> new MontoParticipanteDTO(i.getUsuario().getEmail(), nombre(i.getUsuario()), i.getMonto()))
+                    .toList()
+                : List.of();
+        List<MontoParticipanteDTO> cambiosResponsabilidad =
+                op.getTipoOperacion() == TipoOperacionColaborativa.CAMBIO_REPARTO
+                        || op.getTipoOperacion() == TipoOperacionColaborativa.SALIDA_DEUDA
+                ? cambioResponsabilidadRepository.findByOperacionId(op.getId()).stream()
+                    .map(c -> new MontoParticipanteDTO(c.getUsuario().getEmail(), nombre(c.getUsuario()),
+                            c.getNuevoPendiente()))
+                    .toList()
+                : List.of();
         return new OperacionColaborativaDTO(op.getId(), op.getTipoRecurso(), op.getRecursoId(),
                 op.getTipoOperacion(), op.getMonto(), op.getDescripcion(),
                 nombre(op.getRegistradoPor()), op.getAtribuidoA() == null ? null : nombre(op.getAtribuidoA()),
                 op.getEstado(), op.getCreadoEn(), op.getNuevoMontoObjetivo(), op.getNuevaFechaLimite(),
-                op.getNuevoSaldoPendiente(), op.isCancelarMeta(), atribuciones);
+                op.getNuevoSaldoPendiente(), op.isCancelarMeta(), atribuciones,
+                imputacionesPago, cambiosResponsabilidad);
     }
 
     private static String nombre(Usuario usuario) {

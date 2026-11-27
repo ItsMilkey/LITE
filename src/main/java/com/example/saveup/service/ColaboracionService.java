@@ -30,6 +30,11 @@ public class ColaboracionService {
     private final InvitacionColaborativaRepository invitacionRepository;
     private final ActividadColaborativaRepository actividadRepository;
     private final UsuarioRepository usuarioRepository;
+    private final DeudaGrupalRepository deudaGrupalRepository;
+    private final ParticipanteDeudaGrupalRepository participanteGrupalRepository;
+    private final CuotaDeudaGrupalRepository cuotaGrupalRepository;
+    private final ImputacionPagoGrupalRepository imputacionGrupalRepository;
+    private final OperacionColaborativaRepository operacionRepository;
     private final SecurityUtils securityUtils;
     private final OperacionColaborativaService operaciones;
 
@@ -39,6 +44,11 @@ public class ColaboracionService {
                                InvitacionColaborativaRepository invitacionRepository,
                                ActividadColaborativaRepository actividadRepository,
                                UsuarioRepository usuarioRepository,
+                               DeudaGrupalRepository deudaGrupalRepository,
+                               ParticipanteDeudaGrupalRepository participanteGrupalRepository,
+                               CuotaDeudaGrupalRepository cuotaGrupalRepository,
+                               ImputacionPagoGrupalRepository imputacionGrupalRepository,
+                               OperacionColaborativaRepository operacionRepository,
                                SecurityUtils securityUtils,
                                OperacionColaborativaService operaciones) {
         this.metaRepository = metaRepository;
@@ -47,6 +57,11 @@ public class ColaboracionService {
         this.invitacionRepository = invitacionRepository;
         this.actividadRepository = actividadRepository;
         this.usuarioRepository = usuarioRepository;
+        this.deudaGrupalRepository = deudaGrupalRepository;
+        this.participanteGrupalRepository = participanteGrupalRepository;
+        this.cuotaGrupalRepository = cuotaGrupalRepository;
+        this.imputacionGrupalRepository = imputacionGrupalRepository;
+        this.operacionRepository = operacionRepository;
         this.securityUtils = securityUtils;
         this.operaciones = operaciones;
     }
@@ -110,6 +125,205 @@ public class ColaboracionService {
                 deuda.getId(), deuda.getNombre(), email, creador, dto.permisoEdicion());
         return convertirDeuda(deuda, convertirInvitacion(creada.invitacion(), creada.codigo()),
                 creador.getRut());
+    }
+
+    /**
+     * Alta de una deuda compartida con un acreedor externo (fase 2).
+     *
+     * `participantes` incluye a la persona creadora. La suma de
+     * responsabilidades debe coincidir con el total; las cuotas opcionales
+     * también. Registrar la deuda no toca el efectivo de nadie: refleja la
+     * obligación existente con el tercero.
+     */
+    @Transactional
+    public DeudaGrupalCreadaDTO crearDeudaGrupal(CrearDeudaGrupalDTO dto) {
+        Usuario creador = usuarioActual();
+        java.math.BigDecimal total = dto.montoTotal().setScale(2, java.math.RoundingMode.HALF_UP);
+
+        Map<String, java.math.BigDecimal> responsabilidades = new LinkedHashMap<>();
+        boolean incluyeCreador = false;
+        for (CrearDeudaGrupalDTO.ResponsabilidadParticipanteDTO participante : dto.participantes()) {
+            String email = normalizarEmail(participante.email());
+            if (!responsabilidades.containsKey(email)) {
+                responsabilidades.put(email, participante.monto().setScale(2, java.math.RoundingMode.HALF_UP));
+            }
+            if (email.equals(normalizarEmail(creador.getEmail()))) {
+                incluyeCreador = true;
+            }
+        }
+        if (responsabilidades.size() != dto.participantes().size()) {
+            throw datosInvalidos("Los correos de los participantes no pueden repetirse.");
+        }
+        if (!incluyeCreador) {
+            throw datosInvalidos("Incluye tu propio correo con tu responsabilidad.");
+        }
+        if (responsabilidades.size() < 2) {
+            throw datosInvalidos("Una deuda compartida necesita al menos dos participantes.");
+        }
+        java.math.BigDecimal suma = responsabilidades.values().stream()
+                .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+        if (suma.compareTo(total) != 0) {
+            throw datosInvalidos("La suma de responsabilidades debe coincidir con el total de la deuda.");
+        }
+        if (dto.cuotas() != null && !dto.cuotas().isEmpty()) {
+            java.math.BigDecimal sumaCuotas = dto.cuotas().stream()
+                    .map(CrearDeudaGrupalDTO.CuotaGrupalDTO::monto)
+                    .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add)
+                    .setScale(2, java.math.RoundingMode.HALF_UP);
+            if (sumaCuotas.compareTo(total) != 0) {
+                throw datosInvalidos("La suma de las cuotas debe coincidir con el total de la deuda.");
+            }
+        }
+
+        DeudaGrupal deuda = new DeudaGrupal();
+        deuda.setNombre(dto.nombre().trim());
+        deuda.setDescripcion(dto.descripcion() == null ? null : dto.descripcion().trim());
+        deuda.setAcreedorExterno(dto.acreedorExterno().trim());
+        deuda.setMontoTotal(total);
+        deuda.setSaldoPendiente(total);
+        deuda.setCreador(creador);
+        deuda.setPermisoEdicion(dto.permisoEdicion());
+        deuda.setEstado(EstadoDeudaGrupal.PENDIENTE);
+        deuda = deudaGrupalRepository.save(deuda);
+
+        ParticipanteDeudaGrupal propio = new ParticipanteDeudaGrupal();
+        propio.setDeuda(deuda);
+        propio.setUsuario(creador);
+        propio.setEstado(EstadoParticipanteDeudaGrupal.ACTIVO);
+        propio.setResponsabilidadOriginal(responsabilidades.get(normalizarEmail(creador.getEmail())));
+        propio.setResponsabilidadPendiente(propio.getResponsabilidadOriginal());
+        participanteGrupalRepository.save(propio);
+
+        if (dto.cuotas() != null) {
+            int numero = 1;
+            for (CrearDeudaGrupalDTO.CuotaGrupalDTO cuota : dto.cuotas()) {
+                CuotaDeudaGrupal fila = new CuotaDeudaGrupal();
+                fila.setDeuda(deuda);
+                fila.setNumero(numero++);
+                fila.setMonto(cuota.monto().setScale(2, java.math.RoundingMode.HALF_UP));
+                fila.setFechaVencimiento(cuota.fechaVencimiento());
+                cuotaGrupalRepository.save(fila);
+            }
+        }
+
+        List<InvitacionColaborativaDTO> invitaciones = new ArrayList<>();
+        for (Map.Entry<String, java.math.BigDecimal> entry : responsabilidades.entrySet()) {
+            String email = entry.getKey();
+            if (email.equals(normalizarEmail(creador.getEmail()))) continue;
+            CreadaInvitacion creada = crearInvitacion(TipoRecursoColaborativo.DEUDA_GRUPAL,
+                    deuda.getId(), deuda.getNombre(), email, creador, dto.permisoEdicion(),
+                    entry.getValue());
+            invitaciones.add(convertirInvitacion(creada.invitacion(), creada.codigo()));
+        }
+        return new DeudaGrupalCreadaDTO(convertirDeudaGrupal(deuda, creador.getRut()), invitaciones);
+    }
+
+    @Transactional(readOnly = true)
+    public List<DeudaGrupalResponseDTO> deudasGrupales() {
+        String rut = securityUtils.getAuthenticatedRut();
+        return participanteGrupalRepository
+                .findByUsuarioRutAndEstado(rut, EstadoParticipanteDeudaGrupal.ACTIVO)
+                .stream().map(ParticipanteDeudaGrupal::getDeuda)
+                .distinct()
+                .sorted(java.util.Comparator.comparing(DeudaGrupal::getCreadoEn).reversed()
+                        .thenComparing(DeudaGrupal::getId,
+                                java.util.Comparator.reverseOrder()))
+                .map(deuda -> convertirDeudaGrupal(deuda, rut))
+                .toList();
+    }
+
+    /**
+     * Cancela una deuda grupal que todavía no activó nadie: solo la persona
+     * creadora y solo mientras esté PENDIENTE. Una vez activa, la deuda con
+     * el acreedor externo solo se salda con pagos reales.
+     */
+    @Transactional
+    public void cancelarDeudaGrupal(Long deudaId) {
+        Usuario actor = usuarioActual();
+        DeudaGrupal deuda = deudaGrupalRepository.findByIdForUpdate(deudaId)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda compartida no encontrada."));
+        if (!deuda.getCreador().getRut().equals(actor.getRut())) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+        if (deuda.getEstado() != EstadoDeudaGrupal.PENDIENTE) {
+            throw conflicto("Solo se puede cancelar una deuda compartida antes de que alguien la acepte.");
+        }
+        deuda.setEstado(EstadoDeudaGrupal.CANCELADA);
+        invitacionRepository.findByTipoRecursoAndRecursoIdAndEstado(
+                        TipoRecursoColaborativo.DEUDA_GRUPAL, deuda.getId(),
+                        EstadoInvitacionColaborativa.PENDIENTE)
+                .forEach(i -> i.setEstado(EstadoInvitacionColaborativa.REVOCADA));
+    }
+
+    /**
+     * Propone una deuda directa por el adelanto de un pago grupal: quien
+     * desembolsó más de lo que se le imputó deja constancia de la diferencia
+     * y la otra persona la acepta como cualquier deuda directa.
+     */
+    @Transactional
+    public DeudaDirectaResponseDTO registrarAdelanto(Long deudaId, Long operacionId,
+                                                     RegistrarAdelantoDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaGrupal deuda = deudaGrupalRepository.findById(deudaId)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda compartida no encontrada."));
+        if (participanteGrupalRepository.findByDeudaIdAndUsuarioRut(deudaId, actor.getRut()).isEmpty()) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+        OperacionColaborativa operacion = operacionRepository.findById(operacionId)
+                .orElseThrow(() -> new EntityNotFoundException("Operación colaborativa no encontrada."));
+        if (operacion.getTipoRecurso() != TipoRecursoColaborativo.DEUDA_GRUPAL
+                || !operacion.getRecursoId().equals(deudaId)
+                || operacion.getTipoOperacion() != TipoOperacionColaborativa.PAGO_GRUPAL) {
+            throw datosInvalidos("La operación no es un pago de esta deuda compartida.");
+        }
+        if (!operacion.getRegistradoPor().getRut().equals(actor.getRut())) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO,
+                    "Solo quien desembolsó el pago puede proponer el adelanto.");
+        }
+        if (operacion.getEstado() != EstadoOperacionColaborativa.CONFIRMADO) {
+            throw conflicto("Propón el adelanto cuando el pago esté confirmado.");
+        }
+        Usuario deudor = usuarioRepository.findByEmailIgnoreCase(normalizarEmail(dto.email()))
+                .orElseThrow(() -> new EntityNotFoundException("No se encontró a la persona indicada."));
+        if (deudor.getRut().equals(actor.getRut())) {
+            throw datosInvalidos("No puedes registrar un adelanto a tu favor.");
+        }
+        java.math.BigDecimal imputado = imputacionGrupalRepository.findByOperacionId(operacionId)
+                .stream()
+                .filter(i -> i.getUsuario().getRut().equals(deudor.getRut()))
+                .map(ImputacionPagoGrupal::getMonto)
+                .findFirst()
+                .orElseThrow(() -> datosInvalidos(
+                        "Esa persona no tiene parte imputada en el pago indicado."));
+        java.math.BigDecimal yaAdelantado = yaAdelantadoPor(operacionId, deudor);
+        java.math.BigDecimal disponible = imputado.subtract(yaAdelantado);
+        if (disponible.signum() <= 0) {
+            throw conflicto("Ya registraste el adelanto de esa persona en este pago.");
+        }
+
+        DeudaDirecta directa = new DeudaDirecta();
+        String nombreDeuda = "Adelanto · " + deuda.getNombre();
+        directa.setNombre(nombreDeuda.length() > 100 ? nombreDeuda.substring(0, 100) : nombreDeuda);
+        String descripcion = dto.descripcion() == null || dto.descripcion().isBlank()
+                ? "Adelanto por el pago de la deuda compartida «" + deuda.getNombre() + "»."
+                : dto.descripcion().trim();
+        directa.setDescripcion(descripcion.length() > 255 ? descripcion.substring(0, 255) : descripcion);
+        directa.setMontoOriginal(disponible);
+        directa.setSaldoPendiente(disponible);
+        directa.setCreador(actor);
+        directa.setAcreedor(actor);
+        directa.setCreadorEsDeudor(false);
+        directa.setPermisoEdicion(PermisoEdicionCompartida.TODOS);
+        directa.setEstado(EstadoDeudaDirecta.PENDIENTE);
+        directa.setOrigenDeudaGrupalId(deuda.getId());
+        directa.setOrigenOperacionId(operacionId);
+        deudaRepository.save(directa);
+
+        CreadaInvitacion creada = crearInvitacion(TipoRecursoColaborativo.DEUDA_DIRECTA,
+                directa.getId(), directa.getNombre(), deudor.getEmail(), actor,
+                PermisoEdicionCompartida.TODOS);
+        return convertirDeuda(directa, convertirInvitacion(creada.invitacion(), creada.codigo()),
+                actor.getRut());
     }
 
     @Transactional(readOnly = true)
@@ -204,6 +418,34 @@ public class ColaboracionService {
             meta.setEstadoCompartida(EstadoMetaCompartida.ACTIVA);
             metaRepository.save(meta);
             nombre = meta.getNombre();
+        } else if (invitacion.getTipoRecurso() == TipoRecursoColaborativo.DEUDA_GRUPAL) {
+            DeudaGrupal deuda = deudaGrupalRepository.findByIdForUpdate(invitacion.getRecursoId())
+                    .orElseThrow(() -> new EntityNotFoundException("Deuda compartida no encontrada."));
+            if (deuda.getEstado() == EstadoDeudaGrupal.CANCELADA) {
+                throw conflicto("La deuda compartida ya fue cancelada y no admite nuevas personas.");
+            }
+            if (deuda.getEstado() == EstadoDeudaGrupal.SALDADA) {
+                throw conflicto("La deuda compartida ya está saldada y no admite nuevas personas.");
+            }
+            if (participanteGrupalRepository
+                    .findByDeudaIdAndUsuarioRut(deuda.getId(), usuario.getRut()).isPresent()) {
+                throw conflicto("Ya perteneces a esta deuda compartida.");
+            }
+            java.math.BigDecimal responsabilidad = invitacion.getResponsabilidadInvitada();
+            if (responsabilidad == null || responsabilidad.signum() <= 0) {
+                throw conflicto("La invitación no trae la responsabilidad ofrecida.");
+            }
+            ParticipanteDeudaGrupal participante = new ParticipanteDeudaGrupal();
+            participante.setDeuda(deuda);
+            participante.setUsuario(usuario);
+            participante.setEstado(EstadoParticipanteDeudaGrupal.ACTIVO);
+            participante.setResponsabilidadOriginal(responsabilidad);
+            participante.setResponsabilidadPendiente(responsabilidad);
+            participanteGrupalRepository.save(participante);
+            if (deuda.getEstado() == EstadoDeudaGrupal.PENDIENTE) {
+                deuda.setEstado(EstadoDeudaGrupal.ACTIVA);
+            }
+            nombre = deuda.getNombre();
         } else {
             DeudaDirecta deuda = deudaRepository.findById(invitacion.getRecursoId())
                     .orElseThrow(() -> new EntityNotFoundException("Deuda no encontrada."));
@@ -288,9 +530,43 @@ public class ColaboracionService {
         actividad.setLeida(true);
     }
 
+    /**
+     * Suma los adelantos ya registrados para una persona en un pago. Antes de
+     * que la contraparte acepte, la deuda directa por adelanto no tiene
+     * deudor asignado: la identifica la invitación a su correo.
+     */
+    private java.math.BigDecimal yaAdelantadoPor(Long operacionId, Usuario deudor) {
+        java.math.BigDecimal suma = java.math.BigDecimal.ZERO;
+        String email = normalizarEmail(deudor.getEmail());
+        for (DeudaDirecta previa : deudaRepository.findByOrigenOperacionId(operacionId)) {
+            boolean esDeElla = previa.getDeudor() != null
+                    && previa.getDeudor().getRut().equals(deudor.getRut());
+            if (!esDeElla) {
+                esDeElla = invitacionRepository
+                        .findByTipoRecursoAndRecursoId(TipoRecursoColaborativo.DEUDA_DIRECTA, previa.getId())
+                        .stream()
+                        .anyMatch(i -> normalizarEmail(i.getEmailInvitado()).equals(email)
+                                && i.getEstado() != EstadoInvitacionColaborativa.RECHAZADA
+                                && i.getEstado() != EstadoInvitacionColaborativa.REVOCADA
+                                && i.getEstado() != EstadoInvitacionColaborativa.EXPIRADA);
+            }
+            if (esDeElla) {
+                suma = suma.add(previa.getMontoOriginal());
+            }
+        }
+        return suma;
+    }
+
     private CreadaInvitacion crearInvitacion(TipoRecursoColaborativo tipo, Long recursoId,
                                              String nombre, String email, Usuario creador,
                                              PermisoEdicionCompartida permisoEdicion) {
+        return crearInvitacion(tipo, recursoId, nombre, email, creador, permisoEdicion, null);
+    }
+
+    private CreadaInvitacion crearInvitacion(TipoRecursoColaborativo tipo, Long recursoId,
+                                             String nombre, String email, Usuario creador,
+                                             PermisoEdicionCompartida permisoEdicion,
+                                             java.math.BigDecimal responsabilidadInvitada) {
         String normalizado = normalizarEmail(email);
         if (normalizado.equals(normalizarEmail(creador.getEmail()))) {
             throw datosInvalidos("No puedes invitarte a ti mismo.");
@@ -303,6 +579,7 @@ public class ColaboracionService {
         invitacion.setEmailInvitado(normalizado);
         invitacion.setCreador(creador);
         invitacion.setPermisoEdicion(permisoEdicion);
+        invitacion.setResponsabilidadInvitada(responsabilidadInvitada);
         invitacion.setEstado(EstadoInvitacionColaborativa.PENDIENTE);
         invitacion.setExpiraEn(Date.from(Instant.now().plus(VIGENCIA_INVITACION)));
         InvitacionColaborativa guardada = invitacionRepository.save(invitacion);
@@ -358,7 +635,17 @@ public class ColaboracionService {
             return new InvitacionColaborativaDTO(i.getId(), i.getTipoRecurso(), i.getRecursoId(),
                     meta == null ? "" : meta.getNombre(), nombre(i.getCreador()), i.getEmailInvitado(),
                     null, null, null, meta == null ? null : meta.getMontoObjetivo(),
-                    meta == null ? null : meta.getFechaLimite(), i.getEstado(), i.getExpiraEn(), codigo);
+                    meta == null ? null : meta.getFechaLimite(), i.getEstado(), i.getExpiraEn(), codigo,
+                    null, null, null);
+        }
+        if (i.getTipoRecurso() == TipoRecursoColaborativo.DEUDA_GRUPAL) {
+            DeudaGrupal deuda = deudaGrupalRepository.findById(i.getRecursoId()).orElse(null);
+            return new InvitacionColaborativaDTO(i.getId(), i.getTipoRecurso(), i.getRecursoId(),
+                    deuda == null ? "" : deuda.getNombre(), nombre(i.getCreador()), i.getEmailInvitado(),
+                    null, null, null, null, null, i.getEstado(), i.getExpiraEn(), codigo,
+                    deuda == null ? null : deuda.getAcreedorExterno(),
+                    deuda == null ? null : deuda.getMontoTotal(),
+                    i.getResponsabilidadInvitada());
         }
         DeudaDirecta deuda = deudaRepository.findById(i.getRecursoId()).orElse(null);
         String deudorNombre = deuda == null ? null : deuda.isCreadorEsDeudor()
@@ -368,7 +655,36 @@ public class ColaboracionService {
         return new InvitacionColaborativaDTO(i.getId(), i.getTipoRecurso(), i.getRecursoId(),
                 deuda == null ? "" : deuda.getNombre(), nombre(i.getCreador()), i.getEmailInvitado(),
                 deudorNombre, acreedorNombre, deuda == null ? null : deuda.getMontoOriginal(),
-                null, null, i.getEstado(), i.getExpiraEn(), codigo);
+                null, null, i.getEstado(), i.getExpiraEn(), codigo, null, null, null);
+    }
+
+    private DeudaGrupalResponseDTO convertirDeudaGrupal(DeudaGrupal deuda, String rutActual) {
+        List<ParticipanteDeudaGrupal> participantes =
+                participanteGrupalRepository.findByDeudaIdOrderByCreadoEnAscIdAsc(deuda.getId());
+        List<DeudaGrupalResponseDTO.ParticipanteDeudaGrupalDTO> participantesDTO = participantes
+                .stream().map(p -> new DeudaGrupalResponseDTO.ParticipanteDeudaGrupalDTO(
+                        p.getId(), nombre(p.getUsuario()), p.getUsuario().getEmail(),
+                        p.getResponsabilidadOriginal(), p.getResponsabilidadPendiente(),
+                        p.getEstado(), p.getUsuario().getRut().equals(rutActual)))
+                .toList();
+        java.math.BigDecimal miPendiente = participantes.stream()
+                .filter(p -> p.getUsuario().getRut().equals(rutActual))
+                .map(ParticipanteDeudaGrupal::getResponsabilidadPendiente)
+                .findFirst().orElse(java.math.BigDecimal.ZERO);
+        boolean participanteActual = participantes.stream()
+                .anyMatch(p -> p.getUsuario().getRut().equals(rutActual)
+                        && p.getEstado() == EstadoParticipanteDeudaGrupal.ACTIVO);
+        List<DeudaGrupalResponseDTO.CuotaGrupalResponseDTO> cuotas = cuotaGrupalRepository
+                .findByDeudaIdOrderByNumeroAsc(deuda.getId()).stream()
+                .map(c -> new DeudaGrupalResponseDTO.CuotaGrupalResponseDTO(
+                        c.getNumero(), c.getMonto(), c.getFechaVencimiento()))
+                .toList();
+        return new DeudaGrupalResponseDTO(deuda.getId(), deuda.getNombre(), deuda.getDescripcion(),
+                deuda.getAcreedorExterno(), deuda.getMontoTotal(), deuda.getSaldoPendiente(),
+                deuda.getEstado(), deuda.getPermisoEdicion(), nombre(deuda.getCreador()),
+                deuda.getCreador().getRut().equals(rutActual), participanteActual, miPendiente,
+                participantesDTO, cuotas, deuda.getCreadoEn(),
+                invitacionesPendientes(TipoRecursoColaborativo.DEUDA_GRUPAL, deuda.getId()));
     }
 
     private DeudaDirectaResponseDTO convertirDeuda(DeudaDirecta d, InvitacionColaborativaDTO invitacion,

@@ -57,6 +57,16 @@ public class DeudaDirecta {
     @Column(name = "CREADO_EN", nullable = false, updatable = false)
     private Date creadoEn;
 
+    /**
+     * Procedencia del adelanto: deuda directa generada a partir de un pago
+     * grupal donde quien pagó desembolsó más de lo que se le imputó.
+     */
+    @Column(name = "ORIGEN_DEUDA_GRUPAL_ID")
+    private Long origenDeudaGrupalId;
+
+    @Column(name = "ORIGEN_OPERACION_ID")
+    private Long origenOperacionId;
+
     @PrePersist
     void crearFecha() {
         if (creadoEn == null) creadoEn = new Date();

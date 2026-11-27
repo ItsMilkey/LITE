@@ -55,6 +55,78 @@ public class ColaboracionController {
         return service.deudasDirectas();
     }
 
+    @PostMapping("/deudas-grupales")
+    @Operation(summary = "Registra una deuda compartida con un acreedor externo e invita participantes",
+            description = "La suma de responsabilidades debe coincidir con el total; cada invitación "
+                    + "muestra el total y la responsabilidad ofrecida. Registrar la deuda no modifica "
+                    + "el efectivo de nadie.",
+            operationId = "crearDeudaGrupal")
+    public ResponseEntity<DeudaGrupalCreadaDTO> crearDeudaGrupal(
+            @Valid @RequestBody CrearDeudaGrupalDTO dto) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(service.crearDeudaGrupal(dto));
+    }
+
+    @GetMapping("/deudas-grupales/me")
+    @Operation(summary = "Lista las deudas compartidas del usuario",
+            operationId = "listarDeudasGrupales")
+    public List<DeudaGrupalResponseDTO> deudasGrupales() {
+        return service.deudasGrupales();
+    }
+
+    @PatchMapping("/deudas-grupales/{deudaId}/cancelar")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "Cancela una deuda compartida que todavía no activó nadie",
+            operationId = "cancelarDeudaGrupal")
+    public ResponseEntity<Void> cancelarDeudaGrupal(@PathVariable Long deudaId) {
+        service.cancelarDeudaGrupal(deudaId);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/deudas-grupales/{deudaId}/pagos")
+    @Operation(summary = "Registra un pago real al acreedor externo con imputación",
+            description = "Lo imputado a quien paga se aplica de inmediato; lo imputado a otras "
+                    + "personas queda pendiente hasta su confirmación.",
+            operationId = "registrarPagoDeudaGrupal")
+    public OperacionColaborativaDTO pagarGrupal(@PathVariable Long deudaId,
+                                                @Valid @RequestBody RegistrarPagoGrupalDTO dto) {
+        return operaciones.registrarPagoGrupal(deudaId, dto);
+    }
+
+    @PutMapping("/deudas-grupales/{deudaId}/repartos")
+    @Operation(summary = "Propone un nuevo reparto de responsabilidades pendientes",
+            operationId = "proponerCambioReparto")
+    public OperacionColaborativaDTO proponerCambioReparto(@PathVariable Long deudaId,
+            @Valid @RequestBody ProponerCambioRepartoDTO dto) {
+        return operaciones.proponerCambioReparto(deudaId, dto);
+    }
+
+    @PostMapping("/deudas-grupales/{deudaId}/salir")
+    @Operation(summary = "Sale de una deuda compartida reasignando la responsabilidad pendiente",
+            operationId = "salirDeudaGrupal")
+    public OperacionColaborativaDTO salirDeudaGrupal(@PathVariable Long deudaId,
+            @Valid @RequestBody SalirDeudaGrupalDTO dto) {
+        return operaciones.salirDeudaGrupal(deudaId, dto);
+    }
+
+    @PostMapping("/deudas-grupales/{deudaId}/operaciones/{operacionId}/adelantos")
+    @Operation(summary = "Propone una deuda directa por el adelanto de un pago",
+            description = "Disponible para quien desembolsó más de lo que se le imputó en un pago "
+                    + "confirmado; la otra persona acepta los términos como en cualquier deuda directa.",
+            operationId = "registrarAdelantoDeudaGrupal")
+    public ResponseEntity<DeudaDirectaResponseDTO> registrarAdelanto(@PathVariable Long deudaId,
+            @PathVariable Long operacionId, @Valid @RequestBody RegistrarAdelantoDTO dto) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(service.registrarAdelanto(deudaId, operacionId, dto));
+    }
+
+    @GetMapping("/deudas-grupales/{deudaId}/historial")
+    @Operation(summary = "Lista el historial de una deuda compartida",
+            operationId = "historialDeudaGrupal")
+    public List<OperacionColaborativaDTO> historialDeudaGrupal(@PathVariable Long deudaId) {
+        return operaciones.historial(
+                com.example.saveup.model.enums.TipoRecursoColaborativo.DEUDA_GRUPAL, deudaId);
+    }
+
     @GetMapping("/invitaciones/me")
     @Operation(summary = "Lista invitaciones pendientes del usuario", operationId = "listarInvitacionesColaborativas")
     public List<InvitacionColaborativaDTO> invitaciones() {

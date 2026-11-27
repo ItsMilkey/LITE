@@ -16,4 +16,10 @@ public interface DeudaDirectaRepository extends JpaRepository<DeudaDirecta, Long
 
     List<DeudaDirecta> findByDeudorRutOrAcreedorRutOrderByCreadoEnDesc(String deudorRut, String acreedorRut);
     void deleteByDeudorRutOrAcreedorRut(String deudorRut, String acreedorRut);
+
+    @Query("SELECT d FROM DeudaDirecta d WHERE d.origenOperacionId = :operacionId AND d.deudor.rut = :rut")
+    List<DeudaDirecta> findByOrigenOperacionIdAndDeudorRut(@Param("operacionId") Long operacionId,
+                                                           @Param("rut") String rut);
+
+    List<DeudaDirecta> findByOrigenOperacionId(Long operacionId);
 }

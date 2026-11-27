@@ -15,4 +15,6 @@ public interface InvitacionColaborativaRepository extends JpaRepository<Invitaci
             com.example.saveup.model.enums.TipoRecursoColaborativo tipo,
             Long recursoId,
             EstadoInvitacionColaborativa estado);
+    List<InvitacionColaborativa> findByTipoRecursoAndRecursoId(
+            com.example.saveup.model.enums.TipoRecursoColaborativo tipo, Long recursoId);
 }

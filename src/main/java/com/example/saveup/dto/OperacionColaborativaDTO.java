@@ -22,5 +22,7 @@ public record OperacionColaborativaDTO(
         java.time.LocalDate nuevaFechaLimite,
         BigDecimal nuevoSaldoPendiente,
         boolean cancelarMeta,
-        java.util.List<AtribucionMetaDTO> atribuciones) {
+        java.util.List<AtribucionMetaDTO> atribuciones,
+        java.util.List<MontoParticipanteDTO> imputacionesPago,
+        java.util.List<MontoParticipanteDTO> cambiosResponsabilidad) {
 }

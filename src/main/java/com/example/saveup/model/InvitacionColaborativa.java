@@ -55,6 +55,13 @@ public class InvitacionColaborativa {
     @JoinColumn(name = "ACEPTADO_POR")
     private Usuario aceptadoPor;
 
+    /**
+     * Responsabilidad ofrecida al invitado: solo se usa en invitaciones a
+     * deudas grupales y es la que se fija al aceptar.
+     */
+    @Column(name = "RESPONSABILIDAD_INVITADA", precision = 19, scale = 2)
+    private java.math.BigDecimal responsabilidadInvitada;
+
     @PrePersist
     void crearFecha() {
         if (creadoEn == null) creadoEn = new Date();

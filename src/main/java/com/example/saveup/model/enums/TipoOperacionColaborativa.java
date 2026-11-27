@@ -6,5 +6,8 @@ public enum TipoOperacionColaborativa {
     RETIRO_META,
     PAGO_DEUDA,
     CONDONACION,
-    CAMBIO_FINANCIERO
+    CAMBIO_FINANCIERO,
+    PAGO_GRUPAL,
+    CAMBIO_REPARTO,
+    SALIDA_DEUDA
 }
