@@ -221,7 +221,8 @@ public class MovimientoService {
             throw new EntityNotFoundException("Usuario no encontrado con RUT: " + rut);
         }
         BigDecimal saldo = movimientoRepository.findSaldoByUsuarioRut(rut);
-        return saldo == null ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP) : saldo.setScale(2, RoundingMode.HALF_UP);
+        return saldo == null ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                : saldo.setScale(2, RoundingMode.HALF_UP);
     }
 
     /**

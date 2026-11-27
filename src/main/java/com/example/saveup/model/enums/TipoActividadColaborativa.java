@@ -1,0 +1,12 @@
+package com.example.saveup.model.enums;
+
+public enum TipoActividadColaborativa {
+    INVITACION,
+    INVITACION_ACEPTADA,
+    INVITACION_RECHAZADA,
+    MOVIMIENTO_PENDIENTE,
+    MOVIMIENTO_CONFIRMADO,
+    MOVIMIENTO_RECHAZADO,
+    CAMBIO_PENDIENTE,
+    CAMBIO_CONFIRMADO
+}

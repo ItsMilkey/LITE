@@ -4,6 +4,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import com.example.saveup.model.enums.EstadoMetaCompartida;
 
 @Data
 @Schema(description = "Meta de ahorro del usuario.")
@@ -25,4 +26,10 @@ public class MetaAhorroResponseDTO {
     // Campo calculado en el servicio (ahora persistido)
     @Schema(description = "Monto ahorrado actualmente, con escala 2.", requiredMode = Schema.RequiredMode.REQUIRED)
     private BigDecimal montoActual;
+
+    @Schema(description = "Indica si la meta se gestiona mediante colaboraciones.", requiredMode = Schema.RequiredMode.REQUIRED)
+    private boolean compartida;
+
+    @Schema(description = "Estado de la meta compartida; nulo en metas individuales.", nullable = true)
+    private EstadoMetaCompartida estadoCompartida;
 }

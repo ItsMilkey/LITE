@@ -76,6 +76,7 @@ public class MetaAhorroService {
                 .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada con ID: " + metaId));
 
         securityUtils.validarPropietario(meta.getUsuario().getRut());
+        validarMetaIndividual(meta);
 
         // El signo lo impone el tipo: el movimiento queda negativo y el saldo de la
         // meta sube exactamente ese monto canónico (invariante T1d).
@@ -106,6 +107,7 @@ public class MetaAhorroService {
                 .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada con ID: " + metaId));
 
         securityUtils.validarPropietario(meta.getUsuario().getRut());
+        validarMetaIndividual(meta);
 
         // El signo lo impone el tipo. El control de "total ahorrado" se hace sobre el
         // monto canónico en valor absoluto, no sobre lo que envió el cliente.
@@ -144,6 +146,7 @@ public class MetaAhorroService {
                 .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada con ID: " + metaId));
 
         securityUtils.validarPropietario(meta.getUsuario().getRut());
+        validarMetaIndividual(meta);
 
         // No se puede eliminar la meta por defecto "Ahorros"
         if ("Ahorros".equalsIgnoreCase(meta.getNombre())) {
@@ -178,6 +181,7 @@ public class MetaAhorroService {
                 .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada con ID: " + metaId));
 
         securityUtils.validarPropietario(meta.getUsuario().getRut());
+        validarMetaIndividual(meta);
 
         // Regla: La meta por defecto "Ahorros" no puede tener objetivo ni fecha.
         boolean isDefaultMeta = meta.getMontoObjetivo() == null && meta.getFechaLimite() == null;
@@ -201,6 +205,15 @@ public class MetaAhorroService {
         dto.setMontoObjetivo(meta.getMontoObjetivo());
         dto.setFechaLimite(meta.getFechaLimite());
         dto.setMontoActual(meta.getMontoActual());
+        dto.setCompartida(meta.isCompartida());
+        dto.setEstadoCompartida(meta.getEstadoCompartida());
         return dto;
+    }
+
+    private static void validarMetaIndividual(MetaAhorro meta) {
+        if (meta.isCompartida()) {
+            throw new ErrorNegocio(CodigoError.CONFLICTO_REGLA_NEGOCIO,
+                    "Las metas compartidas se administran desde la sección de colaboraciones.");
+        }
     }
 }

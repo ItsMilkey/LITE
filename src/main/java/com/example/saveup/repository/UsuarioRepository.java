@@ -9,6 +9,7 @@ public interface UsuarioRepository extends JpaRepository<Usuario, String> {
 
     // Método para buscar por email de forma eficiente. Clave para el login.
     Optional<Usuario> findByEmail(String email);
+    Optional<Usuario> findByEmailIgnoreCase(String email);
 
     // Método para verificar si un email ya existe.
     boolean existsByEmail(String email);

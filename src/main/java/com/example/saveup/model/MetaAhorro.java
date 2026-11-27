@@ -34,6 +34,17 @@ public class MetaAhorro {
     @JoinColumn(name = "USUARIO_ID", nullable = false)
     private Usuario usuario;
 
+    @Column(name = "ES_COMPARTIDA", nullable = false)
+    private boolean compartida;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "PERMISO_EDICION_COMPARTIDA", length = 20)
+    private com.example.saveup.model.enums.PermisoEdicionCompartida permisoEdicionCompartida;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "ESTADO_COMPARTIDA", length = 20)
+    private com.example.saveup.model.enums.EstadoMetaCompartida estadoCompartida;
+
     /** Constructor sin argumentos requerido por JPA/Hibernate (explícito, sin Lombok). */
     public MetaAhorro() {
     }

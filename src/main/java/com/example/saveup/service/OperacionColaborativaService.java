@@ -1,0 +1,725 @@
+package com.example.saveup.service;
+
+import com.example.saveup.dto.DecisionOperacionColaborativaDTO;
+import com.example.saveup.dto.AtribucionMetaDTO;
+import com.example.saveup.dto.OperacionColaborativaDTO;
+import com.example.saveup.dto.ProponerCambioDeudaDirectaDTO;
+import com.example.saveup.dto.ProponerCambioMetaDTO;
+import com.example.saveup.dto.RegistrarOperacionColaborativaDTO;
+import com.example.saveup.error.CodigoError;
+import com.example.saveup.error.ErrorNegocio;
+import com.example.saveup.model.*;
+import com.example.saveup.model.enums.*;
+import com.example.saveup.model.CodigoCategoria;
+import com.example.saveup.repository.*;
+import com.example.saveup.security.SecurityUtils;
+import com.example.saveup.service.movimiento.SignoMovimiento;
+import jakarta.persistence.EntityNotFoundException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.*;
+
+@Service
+public class OperacionColaborativaService {
+    private static final BigDecimal CENTAVO = new BigDecimal("0.01");
+    private static final int ESCALA_DINERO = 2;
+
+    private final OperacionColaborativaRepository operacionRepository;
+    private final ParticipanteMetaRepository participanteRepository;
+    private final DeudaDirectaRepository deudaRepository;
+    private final InvitacionColaborativaRepository invitacionRepository;
+    private final MetaAhorroRepository metaRepository;
+    private final AsignacionGastoMetaRepository asignacionRepository;
+    private final ConfirmacionColaborativaRepository confirmacionRepository;
+    private final ActividadColaborativaRepository actividadRepository;
+    private final UsuarioRepository usuarioRepository;
+    private final MovimientoRepository movimientoRepository;
+    private final CategoriaRepository categoriaRepository;
+    private final SecurityUtils securityUtils;
+
+    public OperacionColaborativaService(OperacionColaborativaRepository operacionRepository,
+                                        ParticipanteMetaRepository participanteRepository,
+                                        DeudaDirectaRepository deudaRepository,
+                                        InvitacionColaborativaRepository invitacionRepository,
+                                        MetaAhorroRepository metaRepository,
+                                        AsignacionGastoMetaRepository asignacionRepository,
+                                        ConfirmacionColaborativaRepository confirmacionRepository,
+                                        ActividadColaborativaRepository actividadRepository,
+                                        UsuarioRepository usuarioRepository,
+                                        MovimientoRepository movimientoRepository,
+                                        CategoriaRepository categoriaRepository,
+                                        SecurityUtils securityUtils) {
+        this.operacionRepository = operacionRepository;
+        this.participanteRepository = participanteRepository;
+        this.deudaRepository = deudaRepository;
+        this.invitacionRepository = invitacionRepository;
+        this.metaRepository = metaRepository;
+        this.asignacionRepository = asignacionRepository;
+        this.confirmacionRepository = confirmacionRepository;
+        this.actividadRepository = actividadRepository;
+        this.usuarioRepository = usuarioRepository;
+        this.movimientoRepository = movimientoRepository;
+        this.categoriaRepository = categoriaRepository;
+        this.securityUtils = securityUtils;
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO aportar(Long metaId, RegistrarOperacionColaborativaDTO dto) {
+        Usuario actor = usuarioActual();
+        MetaAhorro meta = metaActiva(metaId, actor);
+        Usuario atribuido = usuarioMeta(metaId, dto.emailAtribucion(), actor);
+        OperacionColaborativa op = nuevaOperacion(TipoRecursoColaborativo.META, metaId,
+                TipoOperacionColaborativa.APORTE_META, dto, actor, atribuido,
+                atribuido.getRut().equals(actor.getRut()));
+        if (op.getEstado() == EstadoOperacionColaborativa.CONFIRMADO) {
+            aplicar(op);
+        } else {
+            solicitarConfirmacion(op, List.of(atribuido));
+        }
+        notificarParticipantesMeta(op, metaId);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO gastar(Long metaId, RegistrarOperacionColaborativaDTO dto) {
+        Usuario actor = usuarioActual();
+        metaActiva(metaId, actor);
+        Usuario atribuido = usuarioMeta(metaId, dto.emailAtribucion(), actor);
+        boolean inmediato = atribuido.getRut().equals(actor.getRut());
+        OperacionColaborativa op = nuevaOperacion(TipoRecursoColaborativo.META, metaId,
+                TipoOperacionColaborativa.GASTO_META, dto, actor, atribuido, inmediato);
+        if (inmediato) {
+            aplicarGastoMeta(op);
+        } else {
+            solicitarConfirmacion(op, List.of(atribuido));
+        }
+        notificarParticipantesMeta(op, metaId);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO retirar(Long metaId, RegistrarOperacionColaborativaDTO dto) {
+        Usuario actor = usuarioActual();
+        MetaAhorro meta = metaActiva(metaId, actor);
+        Usuario atribuido = usuarioMeta(metaId, dto.emailAtribucion(), actor);
+        BigDecimal parte = saldoAtribuido(metaId, atribuido);
+        boolean excedeParte = dto.monto().compareTo(parte) > 0;
+        boolean inmediato = atribuido.getRut().equals(actor.getRut()) && !excedeParte;
+        OperacionColaborativa op = nuevaOperacion(TipoRecursoColaborativo.META, metaId,
+                TipoOperacionColaborativa.RETIRO_META, dto, actor, atribuido, inmediato);
+        if (inmediato) {
+            aplicar(op);
+        } else {
+            List<Usuario> debenAprobar = excedeParte
+                    ? participantesMeta(metaId).stream()
+                        .map(ParticipanteMeta::getUsuario)
+                        .filter(u -> !u.getRut().equals(actor.getRut()))
+                        .toList()
+                    : List.of(atribuido);
+            solicitarConfirmacion(op, debenAprobar);
+        }
+        notificarParticipantesMeta(op, metaId);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO pagarDeuda(Long deudaId, RegistrarOperacionColaborativaDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaDirecta deuda = deudaActiva(deudaId, actor);
+        Usuario pagador = dto.emailAtribucion() == null || dto.emailAtribucion().isBlank()
+                ? actor : usuarioRepository.findByEmailIgnoreCase(dto.emailAtribucion().trim())
+                    .orElseThrow(() -> new EntityNotFoundException("No se encontró al pagador."));
+        if (!pagador.getRut().equals(deuda.getDeudor().getRut())) {
+            throw datosInvalidos("El pago debe atribuirse a la persona deudora.");
+        }
+        if (dto.monto().compareTo(deuda.getSaldoPendiente()) > 0) {
+            throw new ErrorNegocio(CodigoError.DEUDA_SOBREPAGO);
+        }
+        boolean inmediato = pagador.getRut().equals(actor.getRut());
+        OperacionColaborativa op = nuevaOperacion(TipoRecursoColaborativo.DEUDA_DIRECTA, deudaId,
+                TipoOperacionColaborativa.PAGO_DEUDA, dto, actor, pagador, inmediato);
+        if (inmediato) {
+            aplicarPagoDeuda(op, deuda);
+        } else {
+            solicitarConfirmacion(op, List.of(pagador));
+        }
+        notificarParticipantesDeuda(op, deuda);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO condonar(Long deudaId, RegistrarOperacionColaborativaDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaDirecta deuda = deudaActiva(deudaId, actor);
+        if (dto.monto().compareTo(deuda.getSaldoPendiente()) > 0) {
+            throw new ErrorNegocio(CodigoError.DEUDA_SOBREPAGO,
+                    "La condonación no puede superar el saldo pendiente.");
+        }
+        OperacionColaborativa op = nuevaOperacion(TipoRecursoColaborativo.DEUDA_DIRECTA, deudaId,
+                TipoOperacionColaborativa.CONDONACION, dto, actor, null, false);
+        Usuario contraparte = actor.getRut().equals(deuda.getDeudor().getRut())
+                ? deuda.getAcreedor() : deuda.getDeudor();
+        solicitarConfirmacion(op, List.of(contraparte));
+        notificarParticipantesDeuda(op, deuda);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO proponerCambioMeta(Long metaId, ProponerCambioMetaDTO dto) {
+        Usuario actor = usuarioActual();
+        MetaAhorro meta = metaActiva(metaId, actor);
+        if (tieneOperacionPendiente(TipoRecursoColaborativo.META, metaId)) {
+            throw conflicto("Resuelve las operaciones pendientes antes de proponer otro cambio financiero.");
+        }
+        if (dto.montoObjetivo() == null && dto.fechaLimite() == null) {
+            throw datosInvalidos("Indica al menos un cambio financiero.");
+        }
+        validarPermisoEdicion(meta, actor);
+        OperacionColaborativa op = nuevaPropuesta(TipoRecursoColaborativo.META, metaId,
+                meta.getMontoActual(), "Propuesta de cambio en la meta", actor);
+        op.setNuevoMontoObjetivo(dto.montoObjetivo());
+        op.setNuevaFechaLimite(dto.fechaLimite());
+        operacionRepository.save(op);
+        solicitarAprobacionUnanimeMeta(op, metaId, actor);
+        notificarParticipantesMeta(op, metaId);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO proponerCambioDeuda(Long deudaId, ProponerCambioDeudaDirectaDTO dto) {
+        Usuario actor = usuarioActual();
+        DeudaDirecta deuda = deudaActiva(deudaId, actor);
+        if (tieneOperacionPendiente(TipoRecursoColaborativo.DEUDA_DIRECTA, deudaId)) {
+            throw conflicto("Resuelve las operaciones pendientes antes de proponer un cambio financiero.");
+        }
+        validarPermisoEdicion(deuda, actor);
+        BigDecimal nuevoSaldo = dto.saldoPendiente().setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+        if (nuevoSaldo.compareTo(deuda.getSaldoPendiente()) == 0) {
+            throw datosInvalidos("El nuevo saldo debe ser distinto al pendiente actual.");
+        }
+        OperacionColaborativa op = nuevaPropuesta(TipoRecursoColaborativo.DEUDA_DIRECTA, deudaId,
+                deuda.getSaldoPendiente(), "Propuesta de cambio del saldo pendiente", actor);
+        op.setNuevoSaldoPendiente(nuevoSaldo);
+        operacionRepository.save(op);
+        Usuario contraparte = actor.getRut().equals(deuda.getDeudor().getRut())
+                ? deuda.getAcreedor() : deuda.getDeudor();
+        solicitarConfirmacion(op, List.of(contraparte));
+        notificarParticipantesDeuda(op, deuda);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO cancelarMeta(Long metaId) {
+        Usuario actor = usuarioActual();
+        MetaAhorro meta = metaActiva(metaId, actor);
+        if (tieneOperacionPendiente(TipoRecursoColaborativo.META, metaId)) {
+            throw conflicto("Resuelve los movimientos y cambios pendientes antes de cancelar la meta.");
+        }
+        validarPermisoEdicion(meta, actor);
+        if (meta.getMontoActual().signum() != 0) {
+            throw conflicto("Para cancelar la meta, primero deben registrarse todas las devoluciones efectivas.");
+        }
+        OperacionColaborativa op = nuevaPropuesta(TipoRecursoColaborativo.META, metaId,
+                BigDecimal.ZERO.setScale(ESCALA_DINERO), "Propuesta de cancelación de la meta", actor);
+        op.setCancelarMeta(true);
+        operacionRepository.save(op);
+        solicitarAprobacionUnanimeMeta(op, metaId, actor);
+        notificarParticipantesMeta(op, metaId);
+        return convertir(op);
+    }
+
+    @Transactional
+    public OperacionColaborativaDTO decidir(Long operacionId, DecisionOperacionColaborativaDTO decision) {
+        Usuario actor = usuarioActual();
+        OperacionColaborativa op = operacionRepository.findByIdForUpdate(operacionId)
+                .orElseThrow(() -> new EntityNotFoundException("Operación colaborativa no encontrada."));
+        if (op.getEstado() != EstadoOperacionColaborativa.PENDIENTE) {
+            throw conflicto("La operación ya fue respondida.");
+        }
+        ConfirmacionColaborativa confirmacion = confirmacionRepository
+                .findByOperacionIdAndUsuarioRut(operacionId, actor.getRut())
+                .orElseThrow(() -> new ErrorNegocio(CodigoError.PROHIBIDO));
+        if (confirmacion.getEstado() != EstadoConfirmacionColaborativa.PENDIENTE) {
+            throw conflicto("Ya respondiste esta operación.");
+        }
+        confirmacion.setEstado(Boolean.TRUE.equals(decision.aceptar())
+                ? EstadoConfirmacionColaborativa.ACEPTADA : EstadoConfirmacionColaborativa.RECHAZADA);
+        confirmacion.setRespondidoEn(new Date());
+        if (Boolean.FALSE.equals(decision.aceptar())) {
+            op.setEstado(EstadoOperacionColaborativa.RECHAZADO);
+            cerrarAccionesPendientes(op);
+            notificarResultado(op, TipoActividadColaborativa.MOVIMIENTO_RECHAZADO);
+            return convertir(op);
+        }
+
+        List<ConfirmacionColaborativa> confirmaciones = confirmacionRepository.findByOperacionId(operacionId);
+        boolean todasAceptadas = confirmaciones.stream()
+                .allMatch(c -> c.getEstado() == EstadoConfirmacionColaborativa.ACEPTADA);
+        if (todasAceptadas) {
+            aplicar(op);
+            op.setEstado(EstadoOperacionColaborativa.CONFIRMADO);
+            cerrarAccionesPendientes(op);
+            notificarResultado(op, TipoActividadColaborativa.MOVIMIENTO_CONFIRMADO);
+        }
+        return convertir(op);
+    }
+
+    @Transactional(readOnly = true)
+    public List<OperacionColaborativaDTO> historial(TipoRecursoColaborativo tipo, Long recursoId) {
+        Usuario actor = usuarioActual();
+        if (tipo == TipoRecursoColaborativo.META) {
+            participanteRepository.findByMetaIdAndUsuarioRut(recursoId, actor.getRut())
+                    .orElseThrow(() -> new ErrorNegocio(CodigoError.PROHIBIDO));
+        } else {
+            validarParticipacion(tipo, recursoId, actor);
+        }
+        return operacionRepository.findByTipoRecursoAndRecursoIdOrderByCreadoEnDescIdDesc(tipo, recursoId)
+                .stream().map(this::convertir).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public OperacionColaborativaDTO detalleColaborativa(Long operacionId) {
+        OperacionColaborativa op = operacionRepository.findById(operacionId)
+                .orElseThrow(() -> new EntityNotFoundException("Operación colaborativa no encontrada."));
+        Usuario actor = usuarioActual();
+        if (op.getTipoRecurso() == TipoRecursoColaborativo.META) {
+            participanteRepository.findByMetaIdAndUsuarioRut(op.getRecursoId(), actor.getRut())
+                    .orElseThrow(() -> new ErrorNegocio(CodigoError.PROHIBIDO));
+        } else {
+            validarParticipacion(op.getTipoRecurso(), op.getRecursoId(), actor);
+        }
+        return convertir(op);
+    }
+
+    @Transactional
+    public void salirMeta(Long metaId) {
+        Usuario actor = usuarioActual();
+        MetaAhorro meta = metaActiva(metaId, actor);
+        ParticipanteMeta participante = participanteRepository.findByMetaIdAndUsuarioRut(metaId, actor.getRut())
+                .filter(p -> p.getEstado() == EstadoParticipanteMeta.ACTIVO)
+                .orElseThrow(() -> new ErrorNegocio(CodigoError.PROHIBIDO));
+        if (meta.getUsuario().getRut().equals(actor.getRut())) {
+            throw conflicto("La persona creadora debe proponer cancelar la meta en lugar de salir.");
+        }
+        if (saldoAtribuido(metaId, actor).signum() > 0) {
+            throw conflicto("Antes de salir, registra la devolución efectiva de tu saldo atribuible.");
+        }
+        boolean tieneConfirmacionesPendientes = confirmacionRepository
+                .findByUsuarioRutAndEstado(actor.getRut(), EstadoConfirmacionColaborativa.PENDIENTE)
+                .stream().anyMatch(c -> c.getOperacion().getTipoRecurso() == TipoRecursoColaborativo.META
+                        && c.getOperacion().getRecursoId().equals(metaId));
+        if (tieneConfirmacionesPendientes) {
+            throw conflicto("Responde las confirmaciones pendientes antes de salir de la meta.");
+        }
+        participante.setEstado(EstadoParticipanteMeta.SALIO);
+    }
+
+    private OperacionColaborativa nuevaOperacion(TipoRecursoColaborativo recurso, Long recursoId,
+                                                 TipoOperacionColaborativa tipo,
+                                                 RegistrarOperacionColaborativaDTO dto,
+                                                 Usuario actor, Usuario atribuido, boolean inmediato) {
+        OperacionColaborativa op = new OperacionColaborativa();
+        op.setTipoRecurso(recurso);
+        op.setRecursoId(recursoId);
+        op.setTipoOperacion(tipo);
+        op.setMonto(dto.monto().setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+        op.setDescripcion(dto.descripcion().trim());
+        op.setRegistradoPor(actor);
+        op.setAtribuidoA(atribuido);
+        op.setEstado(inmediato
+                ? EstadoOperacionColaborativa.CONFIRMADO : EstadoOperacionColaborativa.PENDIENTE);
+        return operacionRepository.save(op);
+    }
+
+    private void solicitarConfirmacion(OperacionColaborativa op, List<Usuario> usuarios) {
+        Set<String> unicos = new HashSet<>();
+        for (Usuario usuario : usuarios) {
+            if (usuario == null || !unicos.add(usuario.getRut())) continue;
+            ConfirmacionColaborativa confirmacion = new ConfirmacionColaborativa();
+            confirmacion.setOperacion(op);
+            confirmacion.setUsuario(usuario);
+            confirmacion.setEstado(EstadoConfirmacionColaborativa.PENDIENTE);
+            confirmacionRepository.save(confirmacion);
+            guardarActividad(usuario, TipoActividadColaborativa.MOVIMIENTO_PENDIENTE,
+                    op, true);
+        }
+        if (unicos.isEmpty()) {
+            throw new IllegalStateException("Una operación pendiente debe tener al menos una confirmación.");
+        }
+    }
+
+    private void solicitarAprobacionUnanimeMeta(OperacionColaborativa op, Long metaId, Usuario actor) {
+        List<Usuario> aprobadores = participantesMeta(metaId).stream()
+                .map(ParticipanteMeta::getUsuario)
+                .filter(u -> !u.getRut().equals(actor.getRut()))
+                .toList();
+        if (aprobadores.isEmpty()) {
+            aplicar(op);
+            op.setEstado(EstadoOperacionColaborativa.CONFIRMADO);
+            return;
+        }
+        solicitarConfirmacion(op, aprobadores);
+    }
+
+    private OperacionColaborativa nuevaPropuesta(TipoRecursoColaborativo recurso, Long recursoId,
+                                                 BigDecimal montoActual, String descripcion, Usuario actor) {
+        OperacionColaborativa op = new OperacionColaborativa();
+        op.setTipoRecurso(recurso);
+        op.setRecursoId(recursoId);
+        op.setTipoOperacion(TipoOperacionColaborativa.CAMBIO_FINANCIERO);
+        op.setMonto(montoActual.setScale(ESCALA_DINERO, RoundingMode.HALF_UP));
+        op.setDescripcion(descripcion);
+        op.setRegistradoPor(actor);
+        op.setEstado(EstadoOperacionColaborativa.PENDIENTE);
+        return operacionRepository.save(op);
+    }
+
+    private void validarPermisoEdicion(MetaAhorro meta, Usuario actor) {
+        if (meta.getPermisoEdicionCompartida() == PermisoEdicionCompartida.SOLO_CREADOR
+                && !meta.getUsuario().getRut().equals(actor.getRut())) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+    }
+
+    private static void validarPermisoEdicion(DeudaDirecta deuda, Usuario actor) {
+        if (deuda.getPermisoEdicion() == PermisoEdicionCompartida.SOLO_CREADOR
+                && !deuda.getCreador().getRut().equals(actor.getRut())) {
+            throw new ErrorNegocio(CodigoError.PROHIBIDO);
+        }
+    }
+
+    private void aplicar(OperacionColaborativa op) {
+        if (op.getTipoRecurso() == TipoRecursoColaborativo.META) {
+            MetaAhorro meta;
+            if (op.isCancelarMeta()) {
+                meta = metaRepository.findByIdForUpdate(op.getRecursoId())
+                        .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada."));
+                validarMiembroMeta(meta.getId(), op.getRegistradoPor());
+                if (meta.getEstadoCompartida() != EstadoMetaCompartida.ACTIVA) {
+                    throw conflicto("La meta ya no está activa.");
+                }
+            } else {
+                meta = metaActiva(op.getRecursoId(), op.getRegistradoPor());
+            }
+            switch (op.getTipoOperacion()) {
+                case APORTE_META -> {
+                    meta.setMontoActual(meta.getMontoActual().add(op.getMonto()));
+                    crearMovimiento(op.getAtribuidoA(), meta, TipoMovimiento.ABONO_META, op.getMonto(),
+                            op.getDescripcion());
+                }
+                case GASTO_META -> aplicarGastoMeta(op);
+                case RETIRO_META -> {
+                    validarSaldoMeta(meta, op.getMonto());
+                    meta.setMontoActual(meta.getMontoActual().subtract(op.getMonto()));
+                    crearMovimiento(op.getAtribuidoA(), meta, TipoMovimiento.RETIRO_META, op.getMonto(),
+                            op.getDescripcion());
+                }
+                case CAMBIO_FINANCIERO -> {
+                    if (op.isCancelarMeta()) {
+                        if (meta.getMontoActual().signum() != 0) {
+                            throw conflicto("La meta recibió nuevos fondos antes de confirmar la cancelación.");
+                        }
+                        meta.setEstadoCompartida(EstadoMetaCompartida.CANCELADA);
+                        invitacionRepository.findByTipoRecursoAndRecursoIdAndEstado(
+                                        TipoRecursoColaborativo.META, meta.getId(),
+                                        EstadoInvitacionColaborativa.PENDIENTE)
+                                .forEach(i -> i.setEstado(EstadoInvitacionColaborativa.REVOCADA));
+                    } else {
+                        if (op.getNuevoMontoObjetivo() != null) {
+                            meta.setMontoObjetivo(op.getNuevoMontoObjetivo());
+                        }
+                        if (op.getNuevaFechaLimite() != null) {
+                            meta.setFechaLimite(op.getNuevaFechaLimite());
+                        }
+                    }
+                }
+                default -> throw new IllegalStateException("Tipo de operación incompatible con una meta.");
+            }
+            return;
+        }
+
+        DeudaDirecta deuda;
+        if (op.getTipoOperacion() == TipoOperacionColaborativa.CAMBIO_FINANCIERO) {
+            deuda = deudaRepository.findByIdForUpdate(op.getRecursoId())
+                    .orElseThrow(() -> new EntityNotFoundException("Deuda directa no encontrada."));
+            validarMiembroDeuda(deuda, op.getRegistradoPor());
+            if (deuda.getEstado() != EstadoDeudaDirecta.ACTIVA) {
+                throw conflicto("La deuda directa ya no está activa.");
+            }
+        } else {
+            deuda = deudaActiva(op.getRecursoId(), op.getRegistradoPor());
+        }
+        switch (op.getTipoOperacion()) {
+            case PAGO_DEUDA -> aplicarPagoDeuda(op, deuda);
+            case CONDONACION -> {
+                if (op.getMonto().compareTo(deuda.getSaldoPendiente()) > 0) {
+                    throw conflicto("El saldo cambió y ya no alcanza para aplicar la condonación.");
+                }
+                deuda.setSaldoPendiente(deuda.getSaldoPendiente().subtract(op.getMonto()));
+                if (deuda.getSaldoPendiente().signum() == 0) deuda.setEstado(EstadoDeudaDirecta.CONDONADA);
+            }
+            case CAMBIO_FINANCIERO -> {
+                BigDecimal diferencia = op.getNuevoSaldoPendiente().subtract(deuda.getSaldoPendiente());
+                deuda.setMontoOriginal(deuda.getMontoOriginal().add(diferencia));
+                deuda.setSaldoPendiente(op.getNuevoSaldoPendiente());
+            }
+            default -> throw new IllegalStateException("Tipo de operación incompatible con una deuda directa.");
+        }
+    }
+
+    private void aplicarGastoMeta(OperacionColaborativa op) {
+        MetaAhorro meta = metaActiva(op.getRecursoId(), op.getRegistradoPor());
+        validarSaldoMeta(meta, op.getMonto());
+        List<ParticipanteMeta> miembros = participantesMeta(meta.getId());
+        Map<Usuario, BigDecimal> saldos = new LinkedHashMap<>();
+        for (ParticipanteMeta miembro : miembros) {
+            BigDecimal neto = saldoAtribuido(meta.getId(), miembro.getUsuario());
+            if (neto.signum() > 0) saldos.put(miembro.getUsuario(), neto);
+        }
+        BigDecimal totalAtribuido = saldos.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (totalAtribuido.compareTo(op.getMonto()) < 0 || totalAtribuido.signum() == 0) {
+            throw conflicto("El gasto supera los aportes netos disponibles de los participantes.");
+        }
+        Map<Usuario, BigDecimal> reparto = repartirPorSaldo(op.getMonto(), saldos, totalAtribuido);
+        reparto.forEach((usuario, monto) -> {
+            if (monto.signum() <= 0) return;
+            AsignacionGastoMeta asignacion = new AsignacionGastoMeta();
+            asignacion.setOperacion(op);
+            asignacion.setUsuario(usuario);
+            asignacion.setMonto(monto);
+            asignacionRepository.save(asignacion);
+        });
+        meta.setMontoActual(meta.getMontoActual().subtract(op.getMonto()));
+    }
+
+    private Map<Usuario, BigDecimal> repartirPorSaldo(BigDecimal monto, Map<Usuario, BigDecimal> saldos,
+                                                       BigDecimal totalSaldo) {
+        Map<Usuario, BigDecimal> reparto = new LinkedHashMap<>();
+        BigDecimal suma = BigDecimal.ZERO;
+        for (Map.Entry<Usuario, BigDecimal> entry : saldos.entrySet()) {
+            BigDecimal parte = monto.multiply(entry.getValue())
+                    .divide(totalSaldo, 12, RoundingMode.HALF_UP)
+                    .setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+            reparto.put(entry.getKey(), parte);
+            suma = suma.add(parte);
+        }
+        BigDecimal diferencia = monto.subtract(suma);
+        if (diferencia.signum() == 0) return reparto;
+        List<Usuario> orden = saldos.keySet().stream()
+                .sorted(Comparator.<Usuario, BigDecimal>comparing(saldos::get).reversed()
+                        .thenComparing(Usuario::getRut))
+                .toList();
+        int paso = diferencia.signum() > 0 ? 1 : -1;
+        BigDecimal centavos = diferencia.abs().movePointRight(2);
+        int cantidad = centavos.intValueExact();
+        for (int i = 0; i < cantidad; i++) {
+            Usuario usuario = orden.get(i % orden.size());
+            reparto.put(usuario, reparto.get(usuario).add(CENTAVO.multiply(BigDecimal.valueOf(paso))));
+        }
+        return reparto;
+    }
+
+    private BigDecimal saldoAtribuido(Long metaId, Usuario usuario) {
+        BigDecimal neto = BigDecimal.ZERO;
+        List<OperacionColaborativa> operaciones = operacionRepository.findByEstadoAndTipoRecursoAndRecursoId(
+                EstadoOperacionColaborativa.CONFIRMADO, TipoRecursoColaborativo.META, metaId);
+        for (OperacionColaborativa op : operaciones) {
+            if (op.getTipoOperacion() == TipoOperacionColaborativa.APORTE_META
+                    && op.getAtribuidoA() != null && op.getAtribuidoA().getRut().equals(usuario.getRut())) {
+                neto = neto.add(op.getMonto());
+            } else if (op.getTipoOperacion() == TipoOperacionColaborativa.RETIRO_META
+                    && op.getAtribuidoA() != null && op.getAtribuidoA().getRut().equals(usuario.getRut())) {
+                neto = neto.subtract(op.getMonto());
+            } else if (op.getTipoOperacion() == TipoOperacionColaborativa.GASTO_META) {
+                neto = neto.subtract(asignacionRepository.findByOperacionId(op.getId()).stream()
+                        .filter(a -> a.getUsuario().getRut().equals(usuario.getRut()))
+                        .map(AsignacionGastoMeta::getMonto).reduce(BigDecimal.ZERO, BigDecimal::add));
+            }
+        }
+        return neto.max(BigDecimal.ZERO).setScale(ESCALA_DINERO, RoundingMode.HALF_UP);
+    }
+
+    private void aplicarPagoDeuda(OperacionColaborativa op, DeudaDirecta deuda) {
+        if (op.getMonto().compareTo(deuda.getSaldoPendiente()) > 0) {
+            throw new ErrorNegocio(CodigoError.DEUDA_SOBREPAGO);
+        }
+        deuda.setSaldoPendiente(deuda.getSaldoPendiente().subtract(op.getMonto()));
+        if (deuda.getSaldoPendiente().signum() == 0) deuda.setEstado(EstadoDeudaDirecta.PAGADA);
+        crearMovimiento(deuda.getDeudor(), null, TipoMovimiento.PAGO_DEUDA, op.getMonto(),
+                op.getDescripcion());
+        crearMovimiento(deuda.getAcreedor(), null, TipoMovimiento.INGRESO_GENERAL, op.getMonto(),
+                "Pago recibido: " + op.getDescripcion());
+    }
+
+    private void crearMovimiento(Usuario usuario, MetaAhorro meta, TipoMovimiento tipo,
+                                 BigDecimal monto, String descripcion) {
+        Movimiento movimiento = new Movimiento();
+        movimiento.setUsuario(usuario);
+        movimiento.setMetaAhorro(meta);
+        movimiento.setTipoMovimiento(tipo);
+        movimiento.setMonto(SignoMovimiento.aplicar(tipo, monto));
+        movimiento.setDescripcion(descripcion.length() > 100 ? descripcion.substring(0, 100) : descripcion);
+        if (tipo == TipoMovimiento.ABONO_META || tipo == TipoMovimiento.RETIRO_META) {
+            categoriaRepository.findByCodigo(CodigoCategoria.AHORRO).ifPresent(movimiento::setCategoria);
+        } else if (tipo == TipoMovimiento.PAGO_DEUDA) {
+            categoriaRepository.findByCodigo(CodigoCategoria.DEUDAS).ifPresent(movimiento::setCategoria);
+        }
+        movimientoRepository.save(movimiento);
+    }
+
+    private MetaAhorro metaActiva(Long metaId, Usuario actor) {
+        MetaAhorro meta = metaRepository.findByIdForUpdate(metaId)
+                .orElseThrow(() -> new EntityNotFoundException("Meta no encontrada."));
+        validarMiembroMeta(metaId, actor);
+        if (!meta.isCompartida() || meta.getEstadoCompartida() != EstadoMetaCompartida.ACTIVA) {
+            throw conflicto("La meta compartida todavía no está activa o ya fue cancelada.");
+        }
+        boolean cancelacionPendiente = operacionRepository.findByEstadoAndTipoRecursoAndRecursoId(
+                        EstadoOperacionColaborativa.PENDIENTE, TipoRecursoColaborativo.META, metaId)
+                .stream().anyMatch(OperacionColaborativa::isCancelarMeta);
+        if (cancelacionPendiente) {
+            throw conflicto("La meta tiene una cancelación pendiente de aprobación.");
+        }
+        return meta;
+    }
+
+    private DeudaDirecta deudaActiva(Long id, Usuario actor) {
+        DeudaDirecta deuda = deudaRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda directa no encontrada."));
+        validarMiembroDeuda(deuda, actor);
+        if (deuda.getEstado() != EstadoDeudaDirecta.ACTIVA) {
+            throw conflicto("La deuda directa no está activa.");
+        }
+        boolean cambioPendiente = operacionRepository.findByEstadoAndTipoRecursoAndRecursoId(
+                        EstadoOperacionColaborativa.PENDIENTE,
+                        TipoRecursoColaborativo.DEUDA_DIRECTA, id)
+                .stream().anyMatch(op -> op.getTipoOperacion() == TipoOperacionColaborativa.CAMBIO_FINANCIERO);
+        if (cambioPendiente) {
+            throw conflicto("Hay un cambio financiero pendiente de aprobación.");
+        }
+        return deuda;
+    }
+
+    private boolean tieneOperacionPendiente(TipoRecursoColaborativo tipo, Long recursoId) {
+        return !operacionRepository.findByEstadoAndTipoRecursoAndRecursoId(
+                EstadoOperacionColaborativa.PENDIENTE, tipo, recursoId).isEmpty();
+    }
+
+    private Usuario usuarioMeta(Long metaId, String email, Usuario actor) {
+        if (email == null || email.isBlank()) return actor;
+        Usuario atribuido = usuarioRepository.findByEmailIgnoreCase(email.trim())
+                .orElseThrow(() -> new EntityNotFoundException("No se encontró a la persona atribuida."));
+        validarMiembroMeta(metaId, atribuido);
+        return atribuido;
+    }
+
+    private List<ParticipanteMeta> participantesMeta(Long metaId) {
+        return participanteRepository.findByMetaIdAndEstado(metaId, EstadoParticipanteMeta.ACTIVO);
+    }
+
+    private void validarParticipacion(TipoRecursoColaborativo tipo, Long id, Usuario actor) {
+        if (tipo == TipoRecursoColaborativo.META) validarMiembroMeta(id, actor);
+        else validarMiembroDeuda(deudaRepository.findById(id)
+                .orElseThrow(() -> new EntityNotFoundException("Deuda directa no encontrada.")), actor);
+    }
+
+    private void validarMiembroMeta(Long metaId, Usuario actor) {
+        boolean esMiembro = participanteRepository.findByMetaIdAndUsuarioRut(metaId, actor.getRut())
+                .filter(p -> p.getEstado() == EstadoParticipanteMeta.ACTIVO).isPresent();
+        if (!esMiembro) throw new ErrorNegocio(CodigoError.PROHIBIDO);
+    }
+
+    private static void validarMiembroDeuda(DeudaDirecta deuda, Usuario actor) {
+        boolean esParte = (deuda.getDeudor() != null && deuda.getDeudor().getRut().equals(actor.getRut()))
+                || (deuda.getAcreedor() != null && deuda.getAcreedor().getRut().equals(actor.getRut()));
+        if (!esParte) throw new ErrorNegocio(CodigoError.PROHIBIDO);
+    }
+
+    private static void validarSaldoMeta(MetaAhorro meta, BigDecimal monto) {
+        if (monto.compareTo(meta.getMontoActual()) > 0) {
+            throw conflicto("El movimiento supera el saldo disponible de la meta.");
+        }
+    }
+
+    private void notificarParticipantesMeta(OperacionColaborativa op, Long metaId) {
+        for (ParticipanteMeta miembro : participantesMeta(metaId)) {
+            if (miembro.getUsuario().getRut().equals(op.getRegistradoPor().getRut())) continue;
+            if (confirmacionRepository.findByOperacionIdAndUsuarioRut(op.getId(),
+                    miembro.getUsuario().getRut()).isPresent()) continue;
+            guardarActividad(miembro.getUsuario(),
+                    op.getEstado() == EstadoOperacionColaborativa.PENDIENTE
+                            ? TipoActividadColaborativa.MOVIMIENTO_PENDIENTE
+                            : TipoActividadColaborativa.MOVIMIENTO_CONFIRMADO,
+                    op, false);
+        }
+    }
+
+    private void notificarParticipantesDeuda(OperacionColaborativa op, DeudaDirecta deuda) {
+        Usuario[] partes = {deuda.getDeudor(), deuda.getAcreedor()};
+        for (Usuario parte : partes) {
+            if (parte == null || parte.getRut().equals(op.getRegistradoPor().getRut())) continue;
+            if (confirmacionRepository.findByOperacionIdAndUsuarioRut(op.getId(), parte.getRut()).isPresent()) continue;
+            guardarActividad(parte, op.getEstado() == EstadoOperacionColaborativa.PENDIENTE
+                    ? TipoActividadColaborativa.MOVIMIENTO_PENDIENTE
+                    : TipoActividadColaborativa.MOVIMIENTO_CONFIRMADO, op,
+                    false);
+        }
+    }
+
+    private void guardarActividad(Usuario usuario, TipoActividadColaborativa tipo,
+                                  OperacionColaborativa op, boolean requiereAccion) {
+        ActividadColaborativa actividad = new ActividadColaborativa();
+        actividad.setUsuario(usuario);
+        actividad.setTipo(tipo);
+        actividad.setTipoRecurso(op.getTipoRecurso());
+        actividad.setRecursoId(op.getRecursoId());
+        actividad.setOperacion(op);
+        actividad.setAccionRequerida(requiereAccion);
+        actividad.setLeida(false);
+        actividadRepository.save(actividad);
+    }
+
+    private void notificarResultado(OperacionColaborativa op, TipoActividadColaborativa tipo) {
+        guardarActividad(op.getRegistradoPor(), tipo, op, false);
+        for (ActividadColaborativa actividad : actividadRepository.findByOperacionId(op.getId())) {
+            actividad.setAccionRequerida(false);
+        }
+    }
+
+    private void cerrarAccionesPendientes(OperacionColaborativa op) {
+        actividadRepository.findByOperacionId(op.getId()).forEach(a -> a.setAccionRequerida(false));
+    }
+
+    private Usuario usuarioActual() {
+        return usuarioRepository.findById(securityUtils.getAuthenticatedRut())
+                .orElseThrow(() -> new EntityNotFoundException("Usuario autenticado no encontrado."));
+    }
+
+    private OperacionColaborativaDTO convertir(OperacionColaborativa op) {
+        List<AtribucionMetaDTO> atribuciones = op.getTipoOperacion() == TipoOperacionColaborativa.GASTO_META
+                ? asignacionRepository.findByOperacionId(op.getId()).stream()
+                    .map(a -> new AtribucionMetaDTO(nombre(a.getUsuario()), a.getMonto()))
+                    .toList()
+                : List.of();
+        return new OperacionColaborativaDTO(op.getId(), op.getTipoRecurso(), op.getRecursoId(),
+                op.getTipoOperacion(), op.getMonto(), op.getDescripcion(),
+                nombre(op.getRegistradoPor()), op.getAtribuidoA() == null ? null : nombre(op.getAtribuidoA()),
+                op.getEstado(), op.getCreadoEn(), op.getNuevoMontoObjetivo(), op.getNuevaFechaLimite(),
+                op.getNuevoSaldoPendiente(), op.isCancelarMeta(), atribuciones);
+    }
+
+    private static String nombre(Usuario usuario) {
+        return usuario.getNombre() + " " + usuario.getApellido();
+    }
+
+    private static ErrorNegocio datosInvalidos(String mensaje) {
+        return new ErrorNegocio(CodigoError.DATOS_INVALIDOS, mensaje);
+    }
+
+    private static ErrorNegocio conflicto(String mensaje) {
+        return new ErrorNegocio(CodigoError.CONFLICTO_REGLA_NEGOCIO, mensaje);
+    }
+}
