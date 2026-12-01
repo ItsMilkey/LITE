@@ -1,15 +1,45 @@
 name: Keep Service Alive
 
+# Respaldo del keep-alive, NO la fuente principal.
+#
+# El `schedule` de GitHub Actions es "best effort" y además se degrada en repos
+# con poca actividad: con la configuración anterior (`*/14`) este workflow
+# terminó disparándose ~3 veces al día, con huecos de hasta 11 h, mientras
+# Render (plan free) duerme la instancia a los 15 min de inactividad.
+#
+# Por eso el diseño ya no depende de que el cron acierte cada pocos minutos:
+# cada disparo mantiene el servicio despierto ~5 h 40 m con un bucle interno,
+# así que basta con que el cron arranque una vez cada ~6 h.
+#
+# El keep-alive de verdad lo hace un pinger externo cada 5 min; ver
+# `infra/keepalive-worker/` y `docs/DESPLIEGUE.md`.
+
 on:
   schedule:
-    - cron: '*/14 * * * *' # Ejecutar cada 14 minutos (Render se duerme a los 15 min)
-  workflow_dispatch: # Permite activarlo manualmente desde la UI de GitHub si es necesario
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+# Un solo bucle a la vez: si el anterior sigue corriendo, el nuevo espera.
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    # Tope por debajo del máximo de 6 h por job; cubre 5 h 40 m de bucle.
+    timeout-minutes: 350
     steps:
-      - name: Ping Backend to Prevent Scaling Down
-        # Hacemos una petición HEAD (-I) a la raíz para despertar el servicio sin descargar contenido.
-        # La raíz sigue siendo pública y no está versionada; por eso no se usa /api/v1 aquí.
-        run: curl -I https://lite-backend-1wn9.onrender.com/
+      - name: Ping sostenido (uno cada 5 min)
+        env:
+          # Endpoint público real: responde 200 sin credenciales y prueba que
+          # Spring está arriba (la raíz `/` responde 404 y no sirve de señal).
+          URL: 'https://lite-backend-1wn9.onrender.com/api/v1/app/version?plataforma=ANDROID&version=1.0.0'
+        run: |
+          # Primer ping con margen para el cold start (medido ~3 min en Render free).
+          deadline=$((SECONDS + 20400)) # 5 h 40 m
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            code=$(curl -sS -o /dev/null -m 200 -w '%{http_code}' "$URL" || echo '000')
+            echo "$(date -u +%FT%TZ) -> ${code}"
+            sleep 300
+          done

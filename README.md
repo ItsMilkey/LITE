@@ -67,6 +67,7 @@ src/main/resources/
 src/test/java/com/example/saveup/
   controller/  service/  migration/  ...
 docs/   # contrato, guías, diagramas, historias, tareas
+infra/keepalive-worker/   # pinger de Cloudflare que evita el spin-down de Render free
 ```
 
 ## Estado

@@ -104,6 +104,48 @@ suposiciones. Solo se cambian editando el archivo o con una variable de entorno 
   15 min) y entra en vigencia al reiniciar la instancia; cambiar `PUSH_CRON_SECRET` exige
   actualizar el cron externo en la misma ventana.
 
+## Plan free de Render: spin-down y keep-alive
+
+En el plan free, Render **duerme la instancia a los 15 min sin tráfico entrante** y el primer
+request posterior paga el cold start completo (JVM + Spring + Flyway + pool de conexiones):
+en los logs del keep-alive se midió ~3 minutos. Mantenerla despierta es solo cuestión de tráfico
+entrante periódico; no requiere cambiar de plan.
+
+### Qué no funciona
+
+`.github/workflows/keep_alive.yml` con un `schedule` corto (`*/14`). Los cron de GitHub Actions
+son *best effort* y se degradan en repos con poca actividad: en la práctica ese workflow se
+disparó ~3 veces al día en vez de 96, con huecos de hasta 11 h (207 min el mínimo, 452 min la
+mediana sobre 60 ejecuciones), así que la instancia dormía igual y 57 de 60 pings esperaron el
+cold start.
+
+### Qué hay en el repo
+
+| Pieza | Rol |
+|---|---|
+| `infra/keepalive-worker/` | **Principal.** Cloudflare Worker con Cron Trigger cada 5 min (`GET /api/v1/app/version`, endpoint público, 200 sin credenciales). Ver su `README.md` para desplegar con `wrangler`. |
+| `.github/workflows/keep_alive.yml` | **Respaldo.** Ya no depende de un cron preciso: cada disparo (`0 */4 * * *`) mantiene el servicio despierto ~5 h 40 m con un bucle interno que pinga cada 5 min. |
+| App Flutter (`serverWarmupProvider`) | Si aun así llega un cold start, el arranque lo tolera: espera con presupuesto largo y avisa "Despertando el servidor…" en vez de fallar. |
+
+Un solo pinger externo es suficiente; dos no aportan nada y solo consumen cuota. UptimeRobot o
+cron-job.org cada 5 min son equivalentes al Worker si se prefiere no desplegar nada.
+
+### Cuota de horas-instancia
+
+El plan free da **750 h-instancia al mes por workspace**. Mantener el servicio despierto 24/7 son
+~744 h en un mes de 31 días: cabe, pero deja ~6 h de margen, y cada reinicio o despliegue suma.
+Si se agota la cuota, Render suspende el servicio free hasta el siguiente ciclo. Con despliegues
+frecuentes conviene limitar el ping a la franja de uso (p. ej. 06:00–01:00).
+
+### Cómo verificar que funciona
+
+- En los logs del servicio de Render debe haber tráfico cada 5 min y la instancia debe seguir en
+  *Running* sin reinicios por inactividad.
+- Una petición a `GET /api/v1/app/version?plataforma=ANDROID&version=1.0.0` debe responder `200`
+  en décimas de segundo, no en minutos.
+- Si el workflow de respaldo corre, cada línea del log muestra el código HTTP y el ping debe
+  tardar poco (un ping de ~3 min significa que encontró la instancia dormida).
+
 ## Integración continua (`.github/workflows/ci.yml`)
 
 Cada push a `main` y cada pull request ejecutan dos jobs:

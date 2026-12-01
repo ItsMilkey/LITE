@@ -1,0 +1,16 @@
+name = "lite-keepalive"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Pinger del plan free de Render: un ping cada 5 min deja 10 min de margen
+# sobre el spin-down de 15 min, asi que un disparo perdido no duerme la API.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+# Endpoint publico del backend (200 sin credenciales). Cambiar aqui si el
+# servicio de Render cambia de nombre; no es un secreto.
+PING_URL = "https://lite-backend-1wn9.onrender.com/api/v1/app/version?plataforma=ANDROID&version=1.0.0"
+
+[observability]
+enabled = true
