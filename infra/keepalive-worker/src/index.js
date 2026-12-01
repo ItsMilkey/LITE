@@ -33,9 +33,13 @@ async function ping(env) {
 }
 
 export default {
-  /** Cron Trigger: corre según `triggers.crons` de wrangler.toml. */
+  /**
+   * Cron Trigger: corre según `triggers.crons` de wrangler.toml. El resultado del
+   * ping se escribe con `console.log` para que `wrangler tail` muestre, sin abrir
+   * Render, una línea por disparo igual a la del ping manual.
+   */
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(ping(env));
+    ctx.waitUntil(ping(env).then((linea) => console.log(linea)));
   },
 
   /**

@@ -109,7 +109,18 @@ Deployed lite-keepalive triggers (0.5 sec)
    npx wrangler tail
    ```
 
-   Debe caer una línea cada 5 min con `200`.
+   Debe caer una línea cada 5 min con `200`. En las ejecuciones del cron la línea llega
+   dentro de `"logs"`, junto a `"tailAttributes": { "cron": "*/5 * * * *" }`. Deja `tail`
+   corriendo al menos un múltiplo de 5 (UTC), que es cuando dispara el cron; el ping manual
+   no prueba el `scheduled`.
+
+   > **Windows**: `curl.exe` e `Invoke-WebRequest` pueden fallar con
+   > `SEC_E_ILLEGAL_MESSAGE` / "No se puede crear un canal seguro SSL/TLS" al abrir la URL del
+   > Worker. No es el Worker: es `schannel` (el TLS de Windows) rechazando el certificado
+   > wildcard `*.saveuplite.workers.dev` de Cloudflare. El dominio responde bien desde el
+   > navegador, desde Node y desde la app. Para verificar por consola usar
+   > `node -e "fetch('https://lite-keepalive.<tu-subdominio>.workers.dev').then(async r=>console.log(r.status, await r.text()))"`
+   > o `npx wrangler tail` en vez de `curl`.
 
 4. **Del lado de Render**: en **Logs** del servicio debe haber tráfico cada 5 min y la
    instancia debe seguir en *Running* sin reinicios por inactividad. Una petición manual a
@@ -135,6 +146,7 @@ Deployed lite-keepalive triggers (0.5 sec)
 | No aparece el cron en el panel | `[triggers]` mal escrito o deploy viejo | revisar `wrangler.toml` y volver a `npx wrangler deploy` |
 | La URL del Worker devuelve `502`/`503` | la instancia de Render estaba dormida | esperar ~3 min y reintentar; el cron lo mantendrá despierto |
 | Error de cuota | superaste 100 000 peticiones/día | bajar la frecuencia a `*/10 * * * *` |
+| `curl`/PowerShell fallan con `SEC_E_ILLEGAL_MESSAGE` o "canal seguro SSL/TLS" | `schannel` de Windows con el certificado wildcard de `*.workers.dev` | verificar con el navegador, `node -e "fetch(...)"` o `npx wrangler tail`; no es un fallo del Worker |
 | Render sigue durmiendo | el cron corre pero Render cortó por cuota de horas | revisar *Usage* en el panel de Render (750 h/mes) |
 
 ## Coste y cuota de Render
