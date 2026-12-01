@@ -475,7 +475,7 @@ class PreferenciaIntegracionTest {
 
         // Mes frontera: ingreso 1.000 y solo el gasto de frontera (23:30 del último día).
         guardarMes(mesFrontera, "1000.00");
-        Date frontera = Date.from(LocalDate.of(mesFrontera.getYear(), mesFrontera.getMonthValue(), 31)
+        Date frontera = Date.from(mesFrontera.atEndOfMonth()
                 .atTime(23, 30).atZone(FechasMovimiento.zona()).toInstant());
         movimientoRepository.save(movimiento(usuario, frontera, TipoMovimiento.GASTO_GENERAL,
                 "-500.00", vivienda));
